@@ -5059,6 +5059,8 @@ const PRIMES = (() => {
   //  montants : { tous: { poste: valeur }, RESTAURANT: { poste: valeur } } — la valeur d'un restaurant remplace celle de « tous » (vide = « tous »)
   const PPV_2026 = { actif: false, mode: 'montant', sens: '+', pro: true, periode: 'both', plafond: 3000, montants: {}, acces: {} };      // acces : critères d'accès réglés dans l'appli ({ anc, pres, quot, exclus… }) ; exclus : { idPersonne: motif } calculé par l'appli pour ce semestre
   const ppvMontant = (ppv, resto, poste) => { const m = (ppv && ppv.montants) || {}, v = (m[resto] || {})[poste]; return (v !== undefined && v !== null && v !== '') ? (+v || 0) : (+((m.tous || {})[poste]) || 0); };
+  // montant individuel saisi pour une personne et un semestre ({ indiv : { idPersonne : { S1, S2 } } }) ; null = rien de saisi, la grille s'applique
+  const ppvIndividuel = (ppv, id, sem) => { const v = (((ppv && ppv.indiv) || {})[id] || {})['S' + (sem + 1)]; return (v === undefined || v === null || v === '' || !isFinite(+v)) ? null : +v; };
   const seuilsDe = x => { const s = Object.assign({}, SEUILS_2026, x || {}); s.criteres = Object.assign({}, CRITERES_2026, (x && x.criteres) || {}); s.ppv = Object.assign({}, PPV_2026, (x && x.ppv) || {}); return s; };
   // Audits RH / Formation / Marketing / PEP (versés en janvier) : score d'audit saisi par restaurant → palier (≥ 96 % plein, ≥ 93 % palier 2, ≥ 90 % palier 3 ; paliers = montant ÷ 1,5 et ÷ 2,25 arrondis à 10)
   function montantAudit(base, score, sx) {
@@ -5227,6 +5229,10 @@ const PRIMES = (() => {
       if (sem === 1 && ev !== null && ev !== undefined && ev !== '') r.eval = xround(montantEval(Math.max(0, ...lignes.filter(o => o.nom === l.nom).map(o => (bar[o.poste] || [])[14] || 0)), ev, seuils) * fi, 0);
       const avantPpv = r.prel + r.audit + r.oepe + r.r2p + r.oph + r.cfv + r.focus + r.certif + r.ca + r.pac + r.fixe + Object.values(r.custom).reduce((a, v) => a + v, 0) + r.aud.reduce((a, v) => a + v, 0) + r.eval;
       r.ppv = (pvOn && pv.mode === 'pct' && !pvEx[l.nom]) ? xround(avantPpv * ppvMontant(pv, resto, l.poste) * (pv.sens === '-' ? -1 : 1) / 100, 2) : tot('ppv');
+      r.ppvGrille = Math.max(r.ppv, -avantPpv);                                              // montant calculé par la grille, avant un éventuel montant individuel
+      const mi = (pvOn && !pvEx[l.nom]) ? ppvIndividuel(pv, l.nom, sem) : null;
+      r.ppvSaisie = mi !== null;
+      if (r.ppvSaisie) r.ppv = mi * (pv.sens === '-' ? -1 : 1);                               // montant individuel : versé tel quel (ni grille, ni prorata) ; les critères d'accès restent appliqués
       if (avantPpv + r.ppv < 0) r.ppv = -avantPpv;                                           // une prime ne devient jamais négative
       r.total = avantPpv + r.ppv;
       return { ...l, affiche: true, ...r };
@@ -5275,7 +5281,7 @@ const PRIMES = (() => {
     return out;
   }
 
-  return { montantAudit, montantEval, DOMAINES_AUDIT, EVAL_NOMS, ppvMontant, PPV_2026, coefCrit, CRITERES_2026, montantsIndiv, FRAC_INDIV, resultatCustom, SEUILS_2026, INDICATEURS, seuilsDe, slotsDepuis, ORDRE_POSTES, LIBELLES, resultatsCollectifs, MOIS, SOCIETES, POSTES, BAREME_2026, PALIERS_INDIV, posteDe, xround, coef, dernierMois, seuil97, sousObjectif, moy, paliersCollectifs, montantsPoste, calculSemestre };
+  return { montantAudit, montantEval, DOMAINES_AUDIT, EVAL_NOMS, ppvMontant, ppvIndividuel, PPV_2026, coefCrit, CRITERES_2026, montantsIndiv, FRAC_INDIV, resultatCustom, SEUILS_2026, INDICATEURS, seuilsDe, slotsDepuis, ORDRE_POSTES, LIBELLES, resultatsCollectifs, MOIS, SOCIETES, POSTES, BAREME_2026, PALIERS_INDIV, posteDe, xround, coef, dernierMois, seuil97, sousObjectif, moy, paliersCollectifs, montantsPoste, calculSemestre };
 })();
 if (typeof module !== 'undefined' && module.exports) module.exports = PRIMES;
 
@@ -5322,7 +5328,8 @@ async function prLoad() {
     const f = prFr(), a = PRM.annee;
     let [p, o, i, ob, rg] = await Promise.all([prAll('/rest/v1/primes_personnes?select=*&franchise=eq.' + f + '&order=restaurant,ordre,nom'), prAll('/rest/v1/primes_organigramme?select=*&annee=eq.' + a + '&order=personne_id,mois'),
       prAll('/rest/v1/primes_indiv?select=*&annee=eq.' + a), prAll('/rest/v1/primes_objectifs?select=*&franchise=eq.' + f + '&annee=eq.' + a), prAll('/rest/v1/primes_reglages?select=*&franchise=eq.' + f + '&annee=eq.' + a)]);
-    if (!rg.length && a > 2026) { try { rg = await prAll('/rest/v1/primes_reglages?select=*&franchise=eq.' + f + '&annee=eq.' + (a - 1)); } catch (e) { rg = []; } }   // nouvelle année : mêmes conditions que l'année précédente tant qu'elles ne sont pas enregistrées
+    if (!rg.length && a > 2026) { try { rg = await prAll('/rest/v1/primes_reglages?select=*&franchise=eq.' + f + '&annee=eq.' + (a - 1)); } catch (e) { rg = []; }                                   // nouvelle année : mêmes conditions que l'année précédente tant qu'elles ne sont pas enregistrées
+      rg.forEach(x => { if (x.cle === 'seuils' && x.valeur && x.valeur.ppv && x.valeur.ppv.indiv) { x.valeur = Object.assign({}, x.valeur, { ppv: Object.assign({}, x.valeur.ppv) }); delete x.valeur.ppv.indiv; } }); }      // … sauf les montants individuels de PPV, propres à une année
     PRM.personnes = p; PRM.hasEntree = p.length > 0 && Object.prototype.hasOwnProperty.call(p[0], 'date_entree'); PRM.org = o; PRM.hasArret = o.length > 0 && Object.prototype.hasOwnProperty.call(o[0], 'arret'); PRM.indiv = i; PRM.obj = ob; PRM.reg = { bareme: null, seuils: null, perso: [] }; rg.forEach(x => { PRM.reg[x.cle] = x.valeur; });
     try { PRM.aud = await prAll('/rest/v1/primes_audits?select=*&franchise=eq.' + f + '&annee=eq.' + a); PRM.hasAud = true; } catch (e) { PRM.aud = []; PRM.hasAud = false; } if (!Array.isArray(PRM.reg.perso)) PRM.reg.perso = []; PRM.draft = null; PRM.state = 'ok';
   } catch (e) { PRM.state = 'err'; PRM.err = String(e.message || e); }
@@ -5727,11 +5734,11 @@ async function prSaveCond() {
   const d = prDraft(), f = prFr();
   try {
     await prSave('primes_reglages', [{ franchise: f, annee: PRM.annee, cle: 'bareme', valeur: d.bareme }, { franchise: f, annee: PRM.annee, cle: 'seuils', valeur: d.seuils }], 'franchise,annee,cle');
-    PRM.reg.bareme = d.bareme; PRM.reg.seuils = d.seuils; PRM.draft = null; prRender(); prMsg('Conditions enregistrées : montants recalculés.');
-  } catch (e) { prMsg('Enregistrement impossible : ' + e.message + ' (modifier les conditions demande la tuile en Modification et l\'accès à tous les restaurants)', true); }
+    PRM.reg.bareme = d.bareme; PRM.reg.seuils = d.seuils; PRM.draft = null; prRender(); prMsg('Conditions enregistrées : montants recalculés.'); prPpvDit('✓ Enregistré : montants recalculés.');
+  } catch (e) { const t = 'Enregistrement impossible : ' + e.message + ' (modifier les conditions demande la tuile en Modification et l\'accès à tous les restaurants)'; prMsg(t, true); prPpvDit('✗ ' + t, true); }
 }
 async function prResetCond() {
-  if (!confirm('Rétablir le barème et les seuils du classeur PRIMES ' + PRM.annee + ' ? Les primes personnalisées sont conservées.')) return;
+  if (!confirm('Rétablir le barème et les seuils du classeur PRIMES ' + PRM.annee + ' ? La PPV (montants, critères d\'accès, montants individuels) est remise à zéro. Les primes personnalisées sont conservées.')) return;
   try { await prDel('primes_reglages', 'franchise=eq.' + prFr() + '&annee=eq.' + PRM.annee + '&cle=in.(bareme,seuils)'); PRM.reg.bareme = null; PRM.reg.seuils = null; PRM.draft = null; prRender(); prMsg('Valeurs du classeur rétablies.'); }
   catch (e) { prMsg('Impossible : ' + e.message, true); }
 }
@@ -5991,16 +5998,16 @@ function prHtmlPpvAcces(pv) {
       (Object.keys(A.exclus).length ? '<div style="margin-top:6px">' + Object.entries(A.exclus).map(([id, mo]) => '<span class="prm-chip ko" style="margin-right:6px">' + prEsc((nm.get(id) || {}).nom || id) + (mo ? ' · ' + prEsc(mo) : '') + (PRM.lvl < 2 ? '' : ' <a href="#" onclick="prPpvExDel(\'' + id + '\');return false" title="Retirer l\'exclusion" style="color:inherit;font-weight:800">✕</a>') + '</span>').join('') + '</div>' : '') + '</div></div>';
 }
 // ── Impact de la PPV sur les primes, EN DIRECT : calculé avec les montants en cours de saisie (conditions enregistrées inchangées ; rien n'est enregistré) ──
-function prPpvSimu() {
+function prPpvSimu(vueForce) {
   const d = prDraft(), S = PRIMES.seuilsDe(prCfg().seuils);
   S.ppv = Object.assign({}, PRIMES.PPV_2026, d.seuils.ppv || {}, { actif: true });                // la simulation montre l'effet « PPV activée » même si la case n'est pas encore cochée
   const pers = {}, NM = new Map(PRM.personnes.map(p => [p.id, p.nom])), AC = [0, 1].map(i => prPpvAcces(i, S.ppv.acces)); let prov = false;
   [0, 1].forEach(i => { const C = prCalc(i, S); prov = prov || C.prov; Object.entries(C.lignes).forEach(([r, L]) => L.forEach(l => {
-    const a = pers[l.nom] || (pers[l.nom] = { nom: l.nom, lib: NM.get(l.nom) || l.nom, resto: r, poste: l.poste, base: 0, ppv: 0, s: [0, 0], bs: [0, 0], en: [false, false] });
-    a.base += (+l.total || 0) - (+l.ppv || 0); a.ppv += +l.ppv || 0; a.s[i] = +l.ppv || 0; a.bs[i] = (+l.total || 0) - (+l.ppv || 0); a.en[i] = true; if (l.poste) a.poste = l.poste; a.mot = [AC[0][l.nom], AC[1][l.nom]];
+    const a = pers[l.nom] || (pers[l.nom] = { nom: l.nom, lib: NM.get(l.nom) || l.nom, resto: r, poste: l.poste, base: 0, ppv: 0, s: [0, 0], bs: [0, 0], g: [0, 0], sai: [false, false], en: [false, false] });
+    a.base += (+l.total || 0) - (+l.ppv || 0); a.ppv += +l.ppv || 0; a.s[i] = +l.ppv || 0; a.bs[i] = (+l.total || 0) - (+l.ppv || 0); a.en[i] = true; a.g[i] = +l.ppvGrille || 0; a.sai[i] = !!l.ppvSaisie; if (l.poste) a.poste = l.poste; a.mot = [AC[0][l.nom], AC[1][l.nom]];
   })); });
   // période affichée : année entière (défaut), 1er semestre ou 2e semestre ; a.vb / a.vp = montants de la période, a.ppv = PPV de l'année (le plafond reste annuel)
-  const pvu = PRM.ppvVue || ['an', 'S1', 'S2'][PRM.sem || 0], vue = pvu === 'S1' || pvu === 'S2' ? pvu : 'an', ix = vue === 'S1' ? [0] : vue === 'S2' ? [1] : [0, 1];
+  const pvu = vueForce || PRM.ppvVue || ['an', 'S1', 'S2'][PRM.sem || 0], vue = pvu === 'S1' || pvu === 'S2' ? pvu : 'an', ix = vue === 'S1' ? [0] : vue === 'S2' ? [1] : [0, 1];
   const L = Object.values(pers).filter(a => ix.some(i => a.en[i])), R = {}, P = {}, T = { base: 0, ppv: 0, s: [0, 0], n: L.length, nb: 0, an: 0 };
   L.forEach(a => {
     a.vb = ix.reduce((t, i) => t + a.bs[i], 0); a.vp = ix.reduce((t, i) => t + a.s[i], 0);
@@ -6011,12 +6018,15 @@ function prPpvSimu() {
   const nex = L.filter(a => (a.mot || []).some((m, i) => m && ix.indexOf(i) >= 0)).length;
   return { L, R, P, T, prov, pl: +S.ppv.plafond || 0, pv: S.ppv, nex, vue, ix };
 }
-function prPpvSimHtml() {
-  let X; try { X = prPpvSimu(); } catch (e) { return '<div class="prm-sub">Simulation indisponible : ' + prEsc(e.message) + '</div>'; }
-  const d = prDraft(), pv = X.pv, T = X.T, pct = (a, b) => b > 0 ? (a >= 0 ? '+' : '−') + Math.abs(Math.round(a / b * 1000) / 10).toLocaleString('fr-FR') + ' %' : '—', sg = v => (v > 0.004 ? '+' : v < -0.004 ? '−' : '') + prEur(Math.abs(v)), sd = v => (v < -0.004 ? '−' : '') + prEur(Math.abs(v));
+const PR_IC_DL = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg> ';
+const prPpvPct = (a, b) => b > 0 ? (a >= 0 ? '+' : '−') + Math.abs(Math.round(a / b * 1000) / 10).toLocaleString('fr-FR') + ' %' : '—';
+const prPpvSg = v => (v > 0.004 ? '+' : v < -0.004 ? '−' : '') + prEur(Math.abs(v));
+const prPpvVersee = (pv, i) => pv.periode === 'both' || pv.periode === 'S' + (i + 1);
+function prPpvTopHtml(X) {                                            // récapitulatif de la simulation (chiffres clés, par restaurant, par poste, plafond)
+  const d = prDraft(), pv = X.pv, T = X.T, pct = prPpvPct, sg = prPpvSg, sd = v => (v < -0.004 ? '−' : '') + prEur(Math.abs(v));
   const over = X.pl > 0 ? X.L.filter(a => a.ppv > X.pl).sort((a, b) => b.ppv - a.ppv) : [], vl = { an: 'l\'année', S1: 'le 1er semestre', S2: 'le 2e semestre' }[X.vue];
-  let h = '<div class="prm-conds"><div><b>Impact de la PPV sur les primes</b> <span class="prm-sub">simulation en direct avec les montants saisis ci-dessus · ' + (d.dirty ? '<b style="color:var(--gold)">non enregistrés</b>' : 'identiques aux valeurs enregistrées') + ' · versée ' + (pv.periode === 'both' ? 'aux deux semestres' : pv.periode === 'S1' ? 'au 1er semestre seulement' : 'au 2e semestre seulement') + '</span></div>' +
-    '<div class="prm-seg" role="group" aria-label="Période affichée" style="margin:4px 0"><button type="button" class="' + (X.vue === 'an' ? 'on' : '') + '" onclick="prPpvVue(\'an\')">Année</button><button type="button" class="' + (X.vue === 'S1' ? 'on' : '') + '" onclick="prPpvVue(\'S1\')">1er semestre</button><button type="button" class="' + (X.vue === 'S2' ? 'on' : '') + '" onclick="prPpvVue(\'S2\')">2e semestre</button></div>' +
+  let h = '<div><b>Impact de la PPV sur les primes</b> <span class="prm-sub">simulation en direct avec les montants saisis ci-dessus · ' + (d.dirty ? '<b style="color:var(--gold)">non enregistrés</b>' : 'identiques aux valeurs enregistrées') + ' · versée ' + (pv.periode === 'both' ? 'aux deux semestres' : pv.periode === 'S1' ? 'au 1er semestre seulement' : 'au 2e semestre seulement') + '</span></div>' +
+    '<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin:4px 0"><div class="prm-seg" role="group" aria-label="Période affichée"><button type="button" class="' + (X.vue === 'an' ? 'on' : '') + '" onclick="prPpvVue(\'an\')">Année</button><button type="button" class="' + (X.vue === 'S1' ? 'on' : '') + '" onclick="prPpvVue(\'S1\')">1er semestre</button><button type="button" class="' + (X.vue === 'S2' ? 'on' : '') + '" onclick="prPpvVue(\'S2\')">2e semestre</button></div><button type="button" class="prm-btn" onclick="prPpvXlsx()" title="Récapitulatif par restaurant et par poste, et détail par personne (les deux semestres et l\'année)">' + PR_IC_DL + 'Exporter Excel (PPV)</button><span id="prmPpvMsg" class="prm-sub" role="status"></span></div>' +
     '<div class="prm-sub">Résultat affiché pour ' + vl + (X.vue === 'an' ? ' (les deux semestres additionnés)' : ' : primes et PPV de ce semestre seulement') + '.</div>';
   if (!(d.seuils.ppv || {}).actif) h += '<div class="prm-sub" style="color:var(--gold)">La PPV n\'est pas activée : voici l\'effet qu\'elle aurait une fois la case « PPV activée » cochée et enregistrée.</div>';
   if (X.prov) h += '<div class="prm-sub">Primes provisoires : le semestre en cours n\'est pas terminé, les montants peuvent encore évoluer.</div>';
@@ -6027,9 +6037,96 @@ function prPpvSimHtml() {
   h += '<div class="prm-scroll" style="margin-top:8px"><table class="prm-xl"><thead><tr><th class="t-l">Poste</th><th>Personnes</th><th>PPV totale</th><th>PPV moyenne par personne</th></tr></thead><tbody>' +
     PR_POSTES_SEL.filter(([k]) => X.P[k]).map(([k, lib]) => { const x = X.P[k]; return '<tr><td class="t-l prm-n">' + prEsc(lib) + '</td><td class="n">' + x.n + '</td><td class="n">' + sg(x.ppv) + '</td><td class="n">' + prEur(x.n ? x.ppv / x.n : 0) + '</td></tr>'; }).join('') + '</tbody></table></div>';
   if (X.pl > 0) h += '<div class="prm-sub" style="margin-top:8px">' + (over.length ? '<span class="prm-over">' + over.length + ' personne' + (over.length > 1 ? 's' : '') + ' au-dessus du plafond de ' + prEur(X.pl) + '</span> : ' + over.slice(0, 8).map(a => prEsc(a.lib) + ' (' + prEur(a.ppv) + ')').join(', ') + (over.length > 8 ? '…' : '') : 'Personne au-dessus du plafond de ' + prEur(X.pl) + ' sur l\'année.') + (X.vue === 'an' ? '' : ' <span class="prm-sub">(plafond annuel : PPV des deux semestres additionnés, quelle que soit la période affichée)</span>') + '</div>';
-  h += '<details class="prm-det" ' + (PRM.ppvDet ? 'open' : '') + ' ontoggle="PRM.ppvDet=this.open"><summary>Détail par personne</summary><div class="prm-scroll"><table class="prm-xl"><thead><tr><th class="t-l">Restaurant</th><th class="t-l">Poste</th><th class="t-l">Nom</th><th>Primes avant PPV</th><th>PPV</th><th>Primes avec PPV</th><th>Variation</th><th class="t-l">Accès à la PPV</th></tr></thead><tbody>' +
-    X.L.slice().sort((a, b) => (a.resto < b.resto ? -1 : a.resto > b.resto ? 1 : b.vp - a.vp)).map(a => '<tr><td class="t-l">' + prEsc(prRestoLib(a.resto)) + '</td><td class="t-l">' + prEsc(prPosteLib(a.poste)) + '</td><td class="t-l">' + prEsc(a.lib) + '</td><td class="n">' + prEur(a.vb) + '</td><td class="n' + (X.pl > 0 && a.ppv > X.pl ? ' prm-over' : '') + '"><b>' + sg(a.vp) + '</b></td><td class="n">' + prEur(a.vb + a.vp) + '</td><td class="n">' + pct(a.vp, a.vb) + '</td><td class="t-l">' + (((a.mot || []).some((m, i) => m && X.ix.indexOf(i) >= 0)) ? '<span class="prm-over">' + X.ix.map(i => (a.mot || [])[i] ? (i === 0 ? '1er sem. : ' : '2e sem. : ') + (a.mot[i]).map(prEsc).join(', ') : '').filter(Boolean).join(' · ') + '</span>' : '<span class="prm-sub">✓</span>') + '</td></tr>').join('') + '</tbody></table></div></details></div>';
   return h;
+}
+function prPpvCells(a, X) {                                           // les cellules calculées d'une ligne du détail
+  return { vb: prEur(a.vb), vp: '<b>' + prPpvSg(a.vp) + '</b>', tot: prEur(a.vb + a.vp), var: prPpvPct(a.vp, a.vb) };
+}
+function prPpvNbSaisis() { const I = ((prDraft().seuils.ppv || {}).indiv) || {}; return Object.values(I).reduce((t, o) => t + Object.keys(o).length, 0); }
+const prPpvNbLib = n => n ? ' · ' + n + ' montant' + (n > 1 ? 's' : '') + ' individuel' + (n > 1 ? 's' : '') + ' saisi' + (n > 1 ? 's' : '') : ' · saisie de montants individuels';
+function prPpvDetHtml(X) {                                            // détail par personne, avec la saisie d'un montant individuel par semestre
+  const pv = X.pv, ro = PRM.lvl < 2, cols = X.ix.filter(i => prPpvVersee(pv, i)), ordre = PR_POSTES_SEL.map(x => x[0]), rs = prRestos();
+  const L = X.L.slice().sort((a, b) => (rs.indexOf(a.resto) - rs.indexOf(b.resto)) || (ordre.indexOf(a.poste) - ordre.indexOf(b.poste)) || String(a.lib).localeCompare(String(b.lib), 'fr'));      // ordre fixe : une ligne ne change pas de place quand on saisit
+  const val = (a, i) => { const v = ((((prDraft().seuils.ppv || {}).indiv) || {})[a.nom] || {})['S' + (i + 1)]; return v === undefined || v === null ? '' : String(v).replace('.', ','); };
+  const cell = (a, i) => {
+    if (!a.en[i]) return '<td class="c"><span class="prm-sub">—</span></td>';
+    if ((a.mot || [])[i]) return '<td class="c"><span class="prm-sub" title="Sans accès à la PPV ce semestre (critères d\'accès) : aucun montant">sans accès</span></td>';
+    const v = val(a, i), g = Math.round(a.g[i] * (pv.sens === '-' ? -1 : 1) * 100) / 100;
+    return '<td class="n"><input class="prm-in" type="text" inputmode="decimal" ' + (ro ? 'disabled ' : '') + 'style="width:84px;text-align:right' + (v !== '' ? ';border-color:var(--gold);font-weight:800' : '') + '" value="' + prEsc(v) + '" placeholder="' + String(g).replace('.', ',') + '" aria-label="Montant individuel ' + (i === 0 ? '1er' : '2e') + ' semestre, ' + prEsc(a.lib) + '" onchange="prPpvInd(\'' + prEsc(a.nom) + '\',' + i + ',this)"></td>';
+  };
+  const td = (a, k, c, extra) => '<td class="n' + (extra || '') + '" data-c="' + k + '">' + c[k] + '</td>';
+  let h = '<details class="prm-det" style="min-width:0" id="prmPpvDet" ' + (PRM.ppvDet ? 'open' : '') + ' ontoggle="PRM.ppvDet=this.open"><summary>Détail par personne<span id="prmPpvNb">' + prPpvNbLib(prPpvNbSaisis()) + '</span></summary>';
+  h += '<div class="prm-sub" style="margin:0 0 8px">' + (cols.length ? '<b>Montant individuel (€)</b> : case vide = montant de la grille (affiché en gris) ; un montant saisi remplace la grille pour cette personne et ce semestre et est versé <b>tel quel</b>, sans prorata' + (pv.sens === '-' ? ' (retranché, comme la grille)' : '') + '. 0 = pas de PPV. Les critères d\'accès restent appliqués. Pour conserver les montants saisis : « Enregistrer la PPV », juste en dessous.' : 'La PPV n\'est pas versée sur la période affichée : choisissez un autre semestre pour saisir des montants individuels.') + '</div>';
+  h += '<div class="prm-scroll"><table class="prm-xl"><thead><tr><th class="t-l">Restaurant</th><th class="t-l">Poste</th><th class="t-l">Nom</th><th>Primes avant PPV</th>' + cols.map(i => '<th class="g-ppv" style="white-space:normal;min-width:92px">Montant individuel<br>' + (i === 0 ? '1er' : '2e') + ' sem. (€)</th>').join('') + '<th>PPV</th><th>Primes avec PPV</th><th>Variation</th><th class="t-l">Accès à la PPV</th></tr></thead><tbody>' +
+    L.map(a => { const c = prPpvCells(a, X); return '<tr data-pid="' + prEsc(a.nom) + '"><td class="t-l">' + prEsc(prRestoLib(a.resto)) + '</td><td class="t-l">' + prEsc(prPosteLib(a.poste)) + '</td><td class="t-l">' + prEsc(a.lib) + '</td>' + td(a, 'vb', c) + cols.map(i => cell(a, i)).join('') + td(a, 'vp', c, X.pl > 0 && a.ppv > X.pl ? ' prm-over' : '') + td(a, 'tot', c) + td(a, 'var', c) + '<td class="t-l">' + (((a.mot || []).some((m, i) => m && X.ix.indexOf(i) >= 0)) ? '<span class="prm-over">' + X.ix.map(i => (a.mot || [])[i] ? (i === 0 ? '1er sem. : ' : '2e sem. : ') + (a.mot[i]).map(prEsc).join(', ') : '').filter(Boolean).join(' · ') + '</span>' : '<span class="prm-sub">✓</span>') + '</td></tr>'; }).join('') +
+    '</tbody></table></div>';
+  return h + '</details>';
+}
+function prPpvSimHtml() {
+  let X; try { X = prPpvSimu(); } catch (e) { return '<div class="prm-sub">Simulation indisponible : ' + prEsc(e.message) + '</div>'; }
+  return '<div class="prm-conds" style="grid-template-columns:minmax(0,1fr)"><div id="prmPpvTop" class="prm-conds" style="margin:0;grid-template-columns:minmax(0,1fr)">' + prPpvTopHtml(X) + '</div>' + prPpvDetHtml(X) + '</div>';
+}
+function prPpvInd(pid, i, el) {                                       // montant individuel d'une personne pour un semestre (vide = montant de la grille) ; rien n'est enregistré avant « Enregistrer la PPV »
+  if (PRM.lvl < 2) return;
+  const t = String(el.value).replace(/[\s€]/g, '').replace(',', '.');
+  if (t !== '' && !isFinite(+t)) { el.setCustomValidity('Saisissez un nombre, par exemple 250 ou 187,50.'); el.reportValidity(); return; }
+  el.setCustomValidity('');
+  const d = prDraft(), pv = (d.seuils.ppv = Object.assign({}, PRIMES.PPV_2026, d.seuils.ppv || {})), I = (pv.indiv = JSON.parse(JSON.stringify(pv.indiv || {}))), k = 'S' + (i + 1);
+  if (t === '') { if (I[pid]) { delete I[pid][k]; if (!Object.keys(I[pid]).length) delete I[pid]; } }
+  else (I[pid] = I[pid] || {})[k] = Math.round(+t * 100) / 100;
+  const v = t === '' ? '' : String(I[pid][k]).replace('.', ','); el.value = v; el.style.borderColor = v === '' ? '' : 'var(--gold)'; el.style.fontWeight = v === '' ? '' : '800';
+  d.dirty = true; prPpvPatch();
+}
+function prPpvPatch() {                                               // après un montant individuel : récapitulatif et ligne mis à jour sans reconstruire les cases (le curseur reste où il est)
+  const top = document.getElementById('prmPpvTop'), det = document.getElementById('prmPpvDet'); if (!top || !det) return;
+  let X; try { X = prPpvSimu(); } catch (e) { return; }
+  top.innerHTML = prPpvTopHtml(X);
+  const par = new Map(X.L.map(a => [String(a.nom), a]));
+  det.querySelectorAll('tr[data-pid]').forEach(tr => { const a = par.get(tr.getAttribute('data-pid')); if (!a) return; const c = prPpvCells(a, X); Object.keys(c).forEach(k => { const x = tr.querySelector('[data-c="' + k + '"]'); if (x) x.innerHTML = c[k]; }); const p = tr.querySelector('[data-c="vp"]'); if (p) p.classList.toggle('prm-over', X.pl > 0 && a.ppv > X.pl); });
+  const nb = document.getElementById('prmPpvNb'); if (nb) nb.textContent = prPpvNbLib(prPpvNbSaisis());
+}
+function prPpvDit(t, ko) { const e = document.getElementById('prmPpvMsg'); if (e) { e.textContent = t; e.style.color = ko ? 'var(--red)' : 'var(--green)'; } }      // message près du récapitulatif PPV (le message du haut de page n'est pas visible d'ici)
+async function prPpvXlsx() {                                          // export Excel de la PPV : récapitulatif (restaurant, poste) et détail par personne, les deux semestres et l'année (montants affichés, enregistrés ou non)
+  const say = prPpvDit;
+  try { await _loadXlsx(); } catch (e) { return say('Export impossible : bibliothèque Excel non chargée.', true); }
+  try {
+    const S = prPpvSimu('an'), d = prDraft(), pv = S.pv, XL = XLSX, wb = XL.utils.book_new(), rs = prRestos(), ordre = PR_POSTES_SEL.map(x => x[0]);
+    const EUR = '#,##0.00\\ "€"', PCT = '+0.0%;-0.0%;0.0%', bd = { style: 'thin', color: { rgb: 'BFBFBF' } }, bords = { top: bd, bottom: bd, left: bd, right: bd };
+    const st = (o) => ({ font: { name: 'Avenir Next Condensed', sz: o.sz || 12, bold: !!o.b, color: { rgb: o.c || '000000' } }, fill: { patternType: 'solid', fgColor: { rgb: o.f || 'FFFFFF' } }, alignment: { horizontal: o.h || 'center', vertical: 'center', wrapText: !!o.w }, border: o.bd ? bords : undefined, numFmt: o.nf });
+    const feuille = (nom, rows, cols) => {                            // rows : { k: 'titre' | 'note' | 'tete' | 'ligne' | 'total' | '', c: valeurs, f: formats, t: nombre de colonnes de texte }
+      const ws = XL.utils.aoa_to_sheet(rows.map(r => (r.c || []).map(v => v === null || v === undefined ? '' : v))), merges = [];
+      rows.forEach((r, i) => {
+        if (r.k === 'titre' || r.k === 'note') merges.push({ s: { r: i, c: 0 }, e: { r: i, c: cols.length - 1 } });
+        (r.c || []).forEach((v, j) => { const a = XL.utils.encode_cell({ r: i, c: j }), cell = ws[a] || (ws[a] = { t: 's', v: '' }), h = j < (r.t || 1) ? 'left' : (typeof v === 'number' ? 'right' : 'center');
+          cell.s = r.k === 'titre' ? st({ b: 1, sz: 14, c: 'FFFFFF', f: '000000', h: 'left' }) : r.k === 'note' ? st({ h: 'left' }) : r.k === 'tete' ? st({ b: 1, w: 1, c: 'FFFFFF', f: '203864', bd: 1 }) : st({ b: r.k === 'total', f: r.k === 'total' ? 'F2F2F2' : 'FFFFFF', h, bd: 1, nf: (r.f || [])[j] }); });
+      });
+      ws['!cols'] = cols.map(w => ({ wch: w })); ws['!merges'] = merges; ws['!rows'] = rows.map(r => ({ hpt: r.k === 'tete' ? 34 : 20 }));
+      XL.utils.book_append_sheet(wb, ws, nom); return ws;
+    };
+    const somme = (L, f) => L.reduce((t, a) => t + f(a), 0), ron = v => Math.round(v * 100) / 100;
+    const etat = [d.dirty ? 'Simulation : montants en cours de saisie, NON enregistrés' : 'Montants enregistrés', (d.seuils.ppv || {}).actif ? 'PPV activée' : 'PPV NON activée : effet qu\'elle aurait une fois activée', S.prov ? 'primes provisoires (semestre non terminé)' : ''].filter(Boolean).join(' · ');
+    const entete = [{ k: 'titre', c: ['PPV · prime de partage de la valeur ' + PRM.annee] }, { k: 'note', c: [etat] }, { k: 'note', c: ['Versée ' + (pv.periode === 'both' ? 'aux deux semestres' : pv.periode === 'S1' ? 'au 1er semestre seulement' : 'au 2e semestre seulement') + ' · établi le ' + new Date().toLocaleDateString('fr-FR')] }, { k: '', c: [] }];
+    const FR = ['', '0', '0', EUR, EUR, EUR, EUR, EUR, EUR, EUR, PCT];
+    const ligneR = (lib, L, k) => { const b = [0, 1].map(i => somme(L, a => a.bs[i])), p = [0, 1].map(i => somme(L, a => a.s[i])), B = b[0] + b[1], P = p[0] + p[1]; return { k, f: FR, c: [lib, L.length, L.filter(a => Math.abs(a.ppv) > 0.004).length, ron(b[0]), ron(p[0]), ron(b[1]), ron(p[1]), ron(B), ron(P), ron(B + P), B > 0 ? P / B : ''] }; };
+    const recap = entete.concat([{ k: 'tete', c: ['Restaurant', 'Personnes', 'Bénéficiaires', 'Primes avant PPV 1er sem.', 'PPV 1er sem.', 'Primes avant PPV 2e sem.', 'PPV 2e sem.', 'Primes avant PPV année', 'PPV année', 'Primes avec PPV année', 'Variation'] }],
+      rs.filter(r => S.L.some(a => a.resto === r)).map(r => ligneR(prRestoLib(r), S.L.filter(a => a.resto === r), 'ligne')), [ligneR('Total', S.L, 'total'), { k: '', c: [] }]);
+    const FP = ['', '0', '0', EUR, EUR, EUR, EUR];
+    const ligneP = (lib, L, k) => { const p = [0, 1].map(i => somme(L, a => a.s[i])), P = p[0] + p[1]; return { k, f: FP, c: [lib, L.length, L.filter(a => Math.abs(a.ppv) > 0.004).length, ron(p[0]), ron(p[1]), ron(P), ron(L.length ? P / L.length : 0)] }; };
+    recap.push({ k: 'tete', c: ['Poste', 'Personnes', 'Bénéficiaires', 'PPV 1er sem.', 'PPV 2e sem.', 'PPV année', 'PPV moyenne par personne'] });
+    PR_POSTES_SEL.filter(([k]) => S.L.some(a => a.poste === k)).forEach(([k, lib]) => recap.push(ligneP(lib, S.L.filter(a => a.poste === k), 'ligne'))); recap.push(ligneP('Total', S.L, 'total'));
+    feuille('Récap PPV', recap, [30, 12, 13, 16, 14, 16, 14, 16, 14, 16, 11]);
+    const origine = (a, i) => !a.en[i] ? '' : (a.mot || [])[i] ? 'sans accès' : !prPpvVersee(pv, i) ? 'non versée' : a.sai[i] ? 'montant individuel' : 'grille';
+    const acces = a => [0, 1].map(i => (a.mot || [])[i] ? (i === 0 ? '1er sem. : ' : '2e sem. : ') + a.mot[i].join(', ') : '').filter(Boolean).join(' ; ') || 'Oui';
+    const FD = ['', '', '', EUR, EUR, '', EUR, EUR, '', EUR, EUR, EUR, PCT, ''];
+    const L = S.L.slice().sort((a, b) => (rs.indexOf(a.resto) - rs.indexOf(b.resto)) || (ordre.indexOf(a.poste) - ordre.indexOf(b.poste)) || String(a.lib).localeCompare(String(b.lib), 'fr'));
+    const det = entete.concat([{ k: 'tete', c: ['Restaurant', 'Poste', 'Nom', 'Primes avant PPV 1er sem.', 'PPV 1er sem.', 'Origine 1er sem.', 'Primes avant PPV 2e sem.', 'PPV 2e sem.', 'Origine 2e sem.', 'Primes avant PPV année', 'PPV année', 'Primes avec PPV année', 'Variation', 'Accès à la PPV'] }],
+      L.map(a => ({ k: 'ligne', t: 3, f: FD, c: [prRestoLib(a.resto), prPosteLib(a.poste), a.lib, a.en[0] ? ron(a.bs[0]) : '', a.en[0] ? ron(a.s[0]) : '', origine(a, 0), a.en[1] ? ron(a.bs[1]) : '', a.en[1] ? ron(a.s[1]) : '', origine(a, 1), ron(a.vb), ron(a.vp), ron(a.vb + a.vp), a.vb > 0 ? a.vp / a.vb : '', acces(a)] })));
+    const fin = det.length - 1;
+    det.push({ k: 'total', t: 3, f: FD, c: ['Total', '', '', ron(somme(L, a => a.bs[0])), ron(somme(L, a => a.s[0])), '', ron(somme(L, a => a.bs[1])), ron(somme(L, a => a.s[1])), '', ron(somme(L, a => a.vb)), ron(somme(L, a => a.vp)), ron(somme(L, a => a.vb + a.vp)), somme(L, a => a.vb) > 0 ? somme(L, a => a.vp) / somme(L, a => a.vb) : '', ''] });
+    const wd = feuille('Détail par personne', det, [22, 28, 24, 15, 13, 18, 15, 13, 18, 15, 13, 15, 11, 44]);
+    wd['!autofilter'] = { ref: XL.utils.encode_range({ s: { r: entete.length, c: 0 }, e: { r: fin, c: 13 } }) };
+    XL.writeFile(wb, 'PPV_' + PRM.annee + '_' + new Date().toISOString().slice(0, 10) + '.xlsx'); say('Fichier Excel généré.');
+  } catch (e) { say('Export impossible : ' + e.message, true); }
 }
 function prPpvVue(v) { PRM.ppvVue = (v === 'S1' || v === 'S2') ? v : 'an'; const el = document.getElementById('prmPpvSim'); if (el) el.innerHTML = prPpvSimHtml(); }          // période affichée de la simulation (n'enregistre rien)
 function prPpvLive() { clearTimeout(PRM.ppvT); PRM.ppvT = setTimeout(() => { const el = document.getElementById('prmPpvSim'); if (el) el.innerHTML = prPpvSimHtml(); }, 200); }
@@ -16495,7 +16592,7 @@ function switchEspace(name) {
 
 <!-- ════════ DÉTECTION DE MISE À JOUR ════════ -->
 <script>
-const BUILD_VERSION = '20261204-175103';
+const BUILD_VERSION = '20261205-101109';
 (function () {
   if (BUILD_VERSION === '__BUILD' + '_VERSION__') return; // template non généré
   try {
