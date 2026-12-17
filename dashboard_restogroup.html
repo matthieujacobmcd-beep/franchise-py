@@ -4397,6 +4397,11 @@ const FORMS = (() => {
     v.sort((a, b) => String(b.date_eval).localeCompare(String(a.date_eval)) || String(b.maj_le || '').localeCompare(String(a.maj_le || '')));
     return v[0] || null;
   }
+  // Évaluations PAYÉES d'une période : Focus et CFV = chaque évaluation validée (de la plus ancienne à la plus récente) ; certification = la dernière seulement
+  function payees(f, liste) {
+    if (f === 'certif') { const r = retenue(liste); return r ? [r] : []; }
+    return (liste || []).filter(x => x.statut === 'valide').sort((a, b) => String(a.date_eval).localeCompare(String(b.date_eval)) || String(a.maj_le || '').localeCompare(String(b.maj_le || '')));
+  }
   // Une évaluation vide : tous les critères sans réponse
   const vide = (f) => ({ form: f, reponses: {}, commentaires: {}, contexte: {}, points: {} });
   const toutOui = (f, D) => { const r = {}; items(f, D).forEach(i => { r[i.id] = 'OUI'; }); return r; };
@@ -4426,7 +4431,7 @@ const FORMS = (() => {
     else if (S.some((s, i) => i > 0 && !(+s[0] < +S[i - 1][0]))) E.push('Seuils : ils doivent être décroissants (du palier 1 au palier 5).');
     return E;
   }
-  return { DEFS, ORDRE, LIB_PALIER, FRAC, items, reponseOk, coef, score, palier, seuilTxt, periodeDe, periodes, postesConcernes, retenue, vide, toutOui, IDX_BAREME, editable, fusion, nouvelId, verifier, copie };
+  return { DEFS, ORDRE, LIB_PALIER, FRAC, items, reponseOk, coef, score, palier, seuilTxt, periodeDe, periodes, postesConcernes, retenue, payees, vide, toutOui, IDX_BAREME, editable, fusion, nouvelId, verifier, copie };
 })();
 if (typeof module !== 'undefined' && module.exports) module.exports = FORMS;
 
@@ -5338,10 +5343,15 @@ async function prLoad() {
       prAll('/rest/v1/primes_indiv?select=*&annee=eq.' + a), prAll('/rest/v1/primes_objectifs?select=*&franchise=eq.' + f + '&annee=eq.' + a), prAll('/rest/v1/primes_reglages?select=*&franchise=eq.' + f + '&annee=eq.' + a)]);
     if (!rg.length && a > 2026) { try { rg = await prAll('/rest/v1/primes_reglages?select=*&franchise=eq.' + f + '&annee=eq.' + (a - 1)); } catch (e) { rg = []; }                                   // nouvelle année : mêmes conditions que l'année précédente tant qu'elles ne sont pas enregistrées
       rg.forEach(x => { if (x.cle === 'seuils' && x.valeur && x.valeur.ppv && x.valeur.ppv.indiv) { x.valeur = Object.assign({}, x.valeur, { ppv: Object.assign({}, x.valeur.ppv) }); delete x.valeur.ppv.indiv; } }); }      // … sauf les montants individuels de PPV, propres à une année
+    await prLoadFrm();
     PRM.personnes = p; PRM.hasEntree = p.length > 0 && Object.prototype.hasOwnProperty.call(p[0], 'date_entree'); PRM.org = o; PRM.hasArret = o.length > 0 && Object.prototype.hasOwnProperty.call(o[0], 'arret'); PRM.indiv = i; PRM.obj = ob; PRM.reg = { bareme: null, seuils: null, perso: [] }; rg.forEach(x => { PRM.reg[x.cle] = x.valeur; });
     try { PRM.aud = await prAll('/rest/v1/primes_audits?select=*&franchise=eq.' + f + '&annee=eq.' + a); PRM.hasAud = true; } catch (e) { PRM.aud = []; PRM.hasAud = false; } if (!Array.isArray(PRM.reg.perso)) PRM.reg.perso = []; PRM.draft = null; PRM.state = 'ok';
   } catch (e) { PRM.state = 'err'; PRM.err = String(e.message || e); }
   prRender();
+}
+async function prLoadFrm() {                                         // évaluations Focus / CFV validées de l'année : chacune est payée (primes_indiv n'en garde que la dernière)
+  try { PRM.frm = await prAll('/rest/v1/primes_formulaires?select=personne_id,form,periode,palier,date_eval,maj_le&franchise=eq.' + prFr() + '&annee=eq.' + PRM.annee + '&statut=eq.valide&order=date_eval.asc,maj_le.asc'); }
+  catch (e) { PRM.frm = []; }
 }
 async function prSave(table, rows, conflict) {                      // enregistre (ajoute ou met à jour) des lignes ; renvoie les lignes enregistrées
   const r = await prApi('/rest/v1/' + table + '?on_conflict=' + conflict, 'POST', rows, { Prefer: 'resolution=merge-duplicates,return=representation' });
@@ -5354,11 +5364,14 @@ const prMsg = (t, ko) => { PRM.msg = t ? (ko ? '✗ ' : '✓ ') + t : ''; const 
 function prRestos() { const vis = new Set(PRM.personnes.map(p => p.restaurant)); return PRIMES.SOCIETES.map(s => s[1]).filter(r => (typeof RESTOS === 'undefined' || RESTOS.includes(r)) && (vis.has(r) || PRM.lvl >= 1)); }
 function prCfg() { const r = PRM.reg || {}, B = {}; Object.keys(PRIMES.BAREME_2026).forEach(k => { const u = (r.bareme || {})[k] || []; B[k] = PRIMES.BAREME_2026[k].map((v, i) => (u[i] !== undefined && u[i] !== null) ? u[i] : v); }); return { bareme: B, seuils: PRIMES.seuilsDe(r.seuils), perso: (r.perso || []).filter(x => x.actif !== false) }; }
 function prAudRest(r) { const o = {}; PRM.aud.filter(x => x.restaurant === r).forEach(x => { o[x.domaine] = x.score == null ? null : +x.score; }); return o; }
-function prMontantIndiv(i, CF) {                                     // palier issu d'un formulaire d'évaluation → montant du poste (barème en vigueur) ; sinon montant saisi
+const prEvals = i => (i.indic === 'cfv' || i.indic === 'focus') && i.palier != null ? (PRM.frm || []).filter(x => x.personne_id === i.personne_id && x.form === i.indic && x.periode === i.periode) : [];
+function prMontantIndiv(i, CF) {                                     // palier issu d'un formulaire d'évaluation → montant du poste (barème en vigueur) ; Focus et CFV : somme de toutes les évaluations validées de la période ; sinon montant saisi
   if (i.palier == null) return +i.montant || 0;
-  const L = prListeIndiv(i.indic, prPersPostes(i.personne_id), CF || prCfg()); return L ? (L[i.palier] || 0) : 0;
+  const L = prListeIndiv(i.indic, prPersPostes(i.personne_id), CF || prCfg()); if (!L) return 0;
+  const E = prEvals(i); return E.length ? E.reduce((a, x) => a + (L[x.palier] || 0), 0) : (L[i.palier] || 0);
 }
-const prMark = (pid, ind, per) => { const x = PRM.indiv.find(i => i.personne_id === pid && i.indic === ind && i.periode === per); return x && x.formulaire_id ? '<span class="prm-frm" title="Valeur issue d\'un formulaire d\'évaluation (onglet Évaluations) : corrigez-la dans l\'évaluation">' + evaIco + '</span>' : ''; };
+const prMark = (pid, ind, per) => { const x = PRM.indiv.find(i => i.personne_id === pid && i.indic === ind && i.periode === per); if (!x || !x.formulaire_id) return ''; const n = prEvals(x).length;
+  return '<span class="prm-frm" title="' + (n > 1 ? n + ' évaluations validées sur la période, chacune est payée (montant = leur somme). Corrigez-les dans l\'onglet Évaluations' : 'Valeur issue d\'un formulaire d\'évaluation (onglet Évaluations) : corrigez-la dans l\'évaluation') + '">' + evaIco + (n > 1 ? '<b>×' + n + '</b>' : '') + '</span>'; };
 function prCalc(semIdx, seuilsSimu) {                                // seuilsSimu : conditions de remplacement pour une SIMULATION (rien n'est enregistré)
   const CF = prCfg(), D = (typeof DASHBOARD_DATA !== 'undefined') ? DASHBOARD_DATA : {}, obj = {};
   PRM.obj.filter(o => o.semestre === semIdx + 1).forEach(o => { obj[o.restaurant] = { oepe: o.oepe == null ? null : +o.oepe, r2p: o.r2p == null ? null : +o.r2p }; });
@@ -5728,7 +5741,7 @@ function prHtmlCond() {
     '<div><b>PAC (écart en points)</b> : plein à partir de ' + n('pac', 0, pc(S.pac[0])) + ' pt · ÷ 1er palier à partir de ' + n('pac', 1, pc(S.pac[1])) + ' pt · ÷ 2e palier au-dessus de ' + n('pac', 2, pc(S.pac[2])) + ' pt</div>' +
     '<div><b>Audits RH, formation, marketing, PEP</b> (score d\'audit du restaurant, versé en janvier) : plein à partir de ' + n('auditDom', 0, f(S.auditDom[0])) + ' % · ÷ 1er palier à partir de ' + n('auditDom', 1, f(S.auditDom[1])) + ' % · ÷ 2e palier à partir de ' + n('auditDom', 2, f(S.auditDom[2])) + ' %</div>' +
     '<div><b>Évaluation de performance</b> (part du montant de base) : exceptionnel ' + n('evalPct', 0, f(S.evalPct[0])) + ' % · significatif ' + n('evalPct', 1, f(S.evalPct[1])) + ' % · conforme ' + n('evalPct', 2, f(S.evalPct[2])) + ' % · insuffisant ' + n('evalPct', 3, f(S.evalPct[3])) + ' %</div>' +
-    '<div class="prm-sub">OEPE et R2P : sous l\'objectif de chaque restaurant (zone « Objectifs » ci-dessus). Prélèvement et audit : montant par trimestre ; CFV et Focus : par trimestre ; autres : par semestre.</div></div>' +
+    '<div class="prm-sub">OEPE et R2P : sous l\'objectif de chaque restaurant (zone « Objectifs » ci-dessus). Prélèvement et audit : montant par trimestre ; CFV et Focus : par évaluation validée (plusieurs possibles par trimestre) ; autres : par semestre.</div></div>' +
     '<div class="prm-actions"><span class="prm-sub">Après enregistrement, tous les montants sont recalculés.</span><button class="prm-btn" onclick="prResetCond()">Rétablir les valeurs du classeur</button><button class="prm-btn pri" onclick="prSaveCond()">Enregistrer les conditions</button></div></div>';
   return h;
 }
@@ -5880,7 +5893,7 @@ function prPossibles(k, CF) {                                         // lignes 
   if (b[2] > 0) r.push(['OEPE (par semestre)', b[2], null, null, 'Moyenne du semestre sous l\'objectif du restaurant (voir Objectifs)']);
   if (b[3] > 0) r.push(['R2P (par semestre)', b[3], null, null, 'Moyenne du semestre sous l\'objectif du restaurant (voir Objectifs)']);
   if (b[4] > 0) r.push(['OPH (par semestre)', b[4], rd(b[4] / d[0]), rd(b[4] / d[1]), 'Sous ' + S.oph[0] + ' · sous ' + S.oph[1] + ' · sous ' + S.oph[2]]);
-  [['cfv', 5, 'CFV (par trimestre)'], ['focus', 6, 'Focus (par trimestre)'], ['certif', 7, 'Certification (par semestre)']].forEach(([c, i, lib]) => { const m = PRIMES.montantsIndiv(b[i]); if (m) r.push([lib, m[0], m[1], m[2], 'Selon le score saisi : ' + m.slice(0, 5).join(' · ') + ' €']); });
+  [['cfv', 5, 'CFV (par évaluation)'], ['focus', 6, 'Focus (par évaluation)'], ['certif', 7, 'Certification (par semestre)']].forEach(([c, i, lib]) => { const m = PRIMES.montantsIndiv(b[i]); if (m) r.push([lib, m[0], m[1], m[2], 'Selon le score saisi : ' + m.slice(0, 5).join(' · ') + ' €']); });
   if (b[8] > 0) r.push(['CA vs N-1 (par semestre)', b[8], rd(b[8] / d[0]), rd(b[8] / d[1]), '≥ ' + pc(S.ca[0]) + ' · ≥ ' + pc(S.ca[1]) + ' · > ' + pc(S.ca[2])]);
   if (b[9] > 0) r.push(['PAC (par semestre)', b[9], rd(b[9] / d[0], -1), rd(b[9] / d[1], -1), 'Écart en points ≥ ' + pt(S.pac[0]) + ' · ≥ ' + pt(S.pac[1]) + ' · > ' + pt(S.pac[2])]);
   const autres = r.length;                                                                          // les 4 audits figurent pour tous les postes qui ont des primes : à 0 € = non prévu pour ce poste (réglable dans « Conditions des primes »)
@@ -6197,7 +6210,7 @@ async function prEval(pid, v) {
 
 // ══ Évaluations : formulaires Focus, CFV (VSC) et Certification — réalisés dans l'appli, ils alimentent les primes individuelles ══
 // Accès : tuiles « ffoc » (Focus), « fcfv » (CFV), « fcer » (Certification) réglées dans Équipes (1 = consulter, 2 = réaliser, 3 = réaliser et modifier les critères et les points) + restaurants de la personne ; la tuile Primes ouvre aussi la lecture.
-// Suivi annualisé : une évaluation = une personne, un formulaire, une période (trimestre pour Focus et CFV, semestre pour la certification) d'une année ; la dernière évaluation validée de la période fait foi.
+// Suivi annualisé : une évaluation = une personne, un formulaire, une période (trimestre pour Focus et CFV, semestre pour la certification) d'une année ; Focus et CFV : CHAQUE évaluation validée de la période est payée (plusieurs possibles par trimestre) ; certification : la dernière validée fait foi.
 // À la validation, la base (déclencheur) écrit le palier dans primes_indiv : l'onglet Primes en déduit le montant du poste (barème réglable) — aucune double saisie.
 // Prérequis : FORMS (formulaires_engine.js) et les outils de primes.js (prEsc, prApi, prAll, prSave, prDel, prFr, PRM…).
 const EVA = { on: false, lvl: { focus: 0, cfv: 0, certif: 0 }, annee: Math.max(2026, Math.min(new Date().getFullYear(), 2100)), tab: null, sel: null, state: 'idle', err: '', pers: [], rows: [], ed: null, dirty: false, busy: false, msg: '', nom: '', mods: { focus: null, cfv: null, certif: null }, vers: {}, hasMod: false, edit: { focus: false, cfv: false, certif: false }, me: null, ptsOn: false, cmOpen: new Set() };
@@ -6260,7 +6273,7 @@ async function evaLoad() {
 function evaYear(a) { EVA.annee = +a; EVA.state = 'idle'; EVA.sel = null; EVA.ed = null; EVA.me = null; if (typeof ACQ !== 'undefined') { ACQ.ed = null; ACQ.me = null; } evaLoad(); }
 async function evaRefreshPrimes() {                                  // le déclencheur de la base vient de modifier primes_indiv : on relit pour que l'onglet Primes soit à jour
   if (typeof PRM === 'undefined' || PRM.state !== 'ok' || PRM.annee !== EVA.annee) return;
-  try { PRM.indiv = await prAll('/rest/v1/primes_indiv?select=*&annee=eq.' + EVA.annee); } catch (e) { /* la prochaine ouverture de Primes relira */ }
+  try { PRM.indiv = await prAll('/rest/v1/primes_indiv?select=*&annee=eq.' + EVA.annee); await prLoadFrm(); } catch (e) { /* la prochaine ouverture de Primes relira */ }
 }
 
 // ── Qui, quand, combien ──
@@ -6292,7 +6305,7 @@ function evaAvancement(form, resto) {                                // validée
 function evaRender() {
   const box = document.getElementById('evalWrap'); if (!box || !EVA.on) return;
   if (!evaAny()) { box.innerHTML = ''; return; }
-  let h = '<div class="prm eva"><div class="prm-head"><div><div class="prm-t">Évaluations ' + EVA.annee + '</div><div class="prm-s">Focus et CFV par trimestre, certification par semestre · chaque évaluation validée alimente la prime individuelle de la personne · la dernière évaluation validée de la période fait foi' + (evaAcqOn() ? ' · Acquis RZ : grille de validation, sans effet sur les primes' : '') + '</div></div>' +
+  let h = '<div class="prm eva"><div class="prm-head"><div><div class="prm-t">Évaluations ' + EVA.annee + '</div><div class="prm-s">Focus et CFV par trimestre, certification par semestre · chaque évaluation validée alimente la prime individuelle de la personne · Focus et CFV : chaque évaluation validée est payée (plusieurs possibles par trimestre) ; certification : la dernière' + (evaAcqOn() ? ' · Acquis RZ : grille de validation, sans effet sur les primes' : '') + '</div></div>' +
     '<div class="prm-tools"><select class="prm-in" onchange="evaYear(this.value)" title="Année du suivi">' + Array.from({ length: Math.max(1, Math.max(2026, new Date().getFullYear() + 1) - 2025) }, (_, i) => 2026 + i).map(y => '<option value="' + y + '"' + (y === EVA.annee ? ' selected' : '') + '>' + y + '</option>').join('') + '</select>' +
     '<button class="prm-btn" onclick="evaExport()" ' + (EVA.state === 'ok' ? '' : 'disabled') + '><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg> Exporter Excel</button><button class="prm-btn" onclick="evaPdfSuivi()" ' + (EVA.state === 'ok' ? '' : 'disabled') + ' title="Imprimer ou enregistrer le suivi en PDF">Exporter PDF</button></div></div>';
   if (EVA.state === 'load' || EVA.state === 'idle') h += '<div class="prm-card prm-info">Chargement des évaluations…</div>';
@@ -6322,11 +6335,13 @@ function evaHtmlTuiles(rs) {                                         // une tuil
   return '<div class="prm-tiles">' + all + T.join('') + '</div><div class="prm-leg">Pastilles : évaluations validées sur attendues pour la période en cours (l\'année entière pour une année passée).</div>';
 }
 function evaCell(form, p, per) {
-  const L = evaRows(form, p.personne_id, per), R = FORMS.retenue(L), br = L.filter(x => x.statut !== 'valide'), ed = EVA.lvl[form] >= 2, el = evaEligible(form, p, per), pid = p.personne_id;
-  if (R) {
-    const m = evaMontant(form, R.palier, pid), nv = L.filter(x => x.statut === 'valide').length;
-    return '<button class="eva-c ' + evaPalCls(R.palier) + '" onclick="evaEdit(\'' + R.id + '\')" title="' + prEsc(evaNomForm(form) + ' · ' + evaDate(R.date_eval) + ' · réalisé par ' + (R.realise_par || '—') + (nv > 1 ? ' · ' + nv + ' évaluations validées, la dernière compte' : '') + (Object.keys(R.points || {}).length ? ' · points modifiés sur cette fiche' : '')) + '"><b>' + evaPct(R.pct, 1) + '</b><small>' + (R.palier === 5 ? 'aucune prime' : 'palier ' + (R.palier + 1)) + (m != null ? ' · ' + prEur(m) : '') + '</small></button>' +
-      (ed ? '<button class="eva-plus" title="Nouvelle évaluation sur cette période (la dernière validée compte)" onclick="evaNew(\'' + form + '\',\'' + pid + '\',\'' + per + '\')">+</button>' : '') + (br.length ? '<span class="prm-chip na" title="Un brouillon existe aussi">+ brouillon</span>' : '');
+  const L = evaRows(form, p.personne_id, per), R = FORMS.payees(form, L), br = L.filter(x => x.statut !== 'valide'), ed = EVA.lvl[form] >= 2, el = evaEligible(form, p, per), pid = p.personne_id, multi = form !== 'certif';
+  if (R.length) {
+    const nv = L.filter(x => x.statut === 'valide').length;
+    const btn = x => { const m = evaMontant(form, x.palier, pid); return '<button class="eva-c ' + evaPalCls(x.palier) + '" onclick="evaEdit(\'' + x.id + '\')" title="' + prEsc(evaNomForm(form) + ' · ' + evaDate(x.date_eval) + ' · réalisé par ' + (x.realise_par || '—') + (multi && R.length > 1 ? ' · ' + R.length + ' évaluations sur la période, chacune est payée' : (!multi && nv > 1 ? ' · ' + nv + ' évaluations validées, la dernière compte' : '')) + (Object.keys(x.points || {}).length ? ' · points modifiés sur cette fiche' : '')) + '"><b>' + evaPct(x.pct, 1) + '</b><small>' + (x.palier === 5 ? 'aucune prime' : 'palier ' + (x.palier + 1)) + (m != null ? ' · ' + prEur(m) : '') + '</small></button>'; };
+    return '<span class="eva-cs"><span class="eva-cl">' + R.map(btn).join('') +
+      br.map(x => '<button class="eva-br" title="Brouillon non validé : ne compte pas dans les primes" onclick="evaEdit(\'' + x.id + '\')">+ brouillon</button>').join('') + '</span>' +
+      (ed ? '<button class="eva-plus" title="' + (multi ? 'Ajouter une évaluation sur cette période (chaque évaluation validée est payée)' : 'Nouvelle évaluation sur cette période (la dernière validée compte)') + '" onclick="evaNew(\'' + form + '\',\'' + pid + '\',\'' + per + '\')">+</button>' : '') + '</span>';
   }
   if (br.length) return '<button class="eva-c dr" onclick="evaEdit(\'' + br[0].id + '\')" title="Brouillon non validé : ne compte pas dans les primes"><b>Brouillon</b><small>' + (br[0].pct != null ? evaPct(br[0].pct, 0) : 'à terminer') + '</small></button>';
   if (el && ed) return '<button class="eva-add" onclick="evaNew(\'' + form + '\',\'' + pid + '\',\'' + per + '\')">+ Réaliser</button>';
@@ -6339,7 +6354,7 @@ function evaHtmlForm(form, restos) {
     h += '<div class="prm-card"><div class="prm-ct"><span class="prm-rn" style="--tc:' + (PR_RCOL[r] || '#64748b') + '"><i></i>' + prEsc(prRestoLib(r)) + '</span><span>' + prEsc(D.titre) + ' ' + EVA.annee + '</span></div><div class="prm-scroll"><table class="prm-xl eva-t"><thead><tr><th class="t-l">Nom</th><th class="t-l">Poste</th>' + pers.map(per => '<th class="' + (per === ref ? 'now' : '') + '">' + evaPerLib(per) + '</th>').join('') + '<th>Moyenne</th>' + (typeof PRM !== 'undefined' && PRM.state === 'ok' && PRM.annee === EVA.annee ? '<th class="g-tot">Prime de l\'année</th>' : '') + '</tr></thead><tbody>';
     let tot = 0, hasTot = false;
     P.forEach(p => {
-      const rets = pers.map(per => FORMS.retenue(evaRows(form, p.personne_id, per))), ok = rets.filter(Boolean), moy = ok.length ? ok.reduce((a, x) => a + (+x.pct || 0), 0) / ok.length : null;
+      const ok = pers.flatMap(per => FORMS.payees(form, evaRows(form, p.personne_id, per))), moy = ok.length ? ok.reduce((a, x) => a + (+x.pct || 0), 0) / ok.length : null;
       const ms = ok.map(x => evaMontant(form, x.palier, p.personne_id)), prime = ms.some(v => v != null) ? ms.reduce((a, v) => a + (v || 0), 0) : null; if (prime != null) { tot += prime; hasTot = true; }
       const posts = Object.keys(p.postes_mois || {}).filter(po => FORMS.postesConcernes(form, evaBareme()).includes(po)).map(po => prPosteLib(po)).join(' / ');
       h += '<tr' + (p.actif === false ? ' class="eva-off"' : '') + '><td class="t-l prm-n">' + prEsc(p.nom) + (p.actif === false ? ' <span class="prm-sub">(inactif)</span>' : '') + '</td><td class="t-l">' + prEsc(posts || '—') + '</td>' + pers.map(per => '<td class="c' + (per === ref ? ' now' : '') + '">' + evaCell(form, p, per) + '</td>').join('') + '<td class="c">' + (moy == null ? '<span class="prm-sub">—</span>' : '<b>' + evaPct(moy, 1) + '</b>') + '</td>' + (typeof PRM !== 'undefined' && PRM.state === 'ok' && PRM.annee === EVA.annee ? '<td class="n t-tot">' + (prime == null ? '—' : prEur(prime)) + '</td>' : '') + '</tr>';
@@ -6411,6 +6426,11 @@ function evaSumHtml(e) {
     '<div><span>Prime</span><b>' + (m != null ? prEur(m) : (pal == null ? '—' : FORMS.LIB_PALIER[pal] + ' du poste')) + '</b></div><div><span>Renseignés</span><b>' + s.repondus + ' / ' + s.total + '</b></div>' +
     (nMod ? '<div><span>Points modifiés</span><b class="eva-modif">' + nMod + ' critère' + (nMod > 1 ? 's' : '') + '</b></div>' : '') + '</div>';
 }
+function evaDejaHtml(e) {                                            // Focus / CFV : d'autres évaluations validées sur le même trimestre → celle-ci s'ajoute, elle ne les remplace pas
+  if (e.form === 'certif' || !e.personne_id) return '';
+  const L = FORMS.payees(e.form, evaRows(e.form, e.personne_id, e.periode)).filter(x => x.id !== e.id); if (!L.length || e.statut === 'valide') return '';
+  return '<div class="prm-card prm-info eva-deja">Déjà ' + (L.length > 1 ? L.length + ' évaluations validées' : 'une évaluation validée') + ' sur ' + prEsc(evaPerLib(e.periode)) + ' (' + L.map(x => evaDate(x.date_eval) + ' : ' + evaPct(x.pct, 1)).join(' ; ') + '). Celle-ci sera <b>payée en plus</b>. Pour corriger une évaluation existante, fermez cette fiche et ouvrez-la dans le suivi.</div>';
+}
 function evaHtmlEd() {
   const e = EVA.ed, D = evaDefEd(e), ro = EVA.lvl[e.form] < 2, P = evaPersForEd(), cert = e.form === 'certif', ex = !!e.id, sc = FORMS.score(e.form, e.reponses, D, e.points);
   const rs = evaRestos(), an = EVA.annee, canPts = !ro && EVA.hasMod && !!EVA.edit[e.form], pOn = canPts && EVA.ptsOn, nMod = Object.keys(e.points || {}).length;
@@ -6422,6 +6442,7 @@ function evaHtmlEd() {
     '<label>' + (cert ? 'Date de certification' : 'Date') + '<input type="date" ' + (ro ? 'disabled' : '') + ' min="' + an + '-01-01" max="' + an + '-12-31" value="' + prEsc(e.date_eval) + '" onchange="evaField(\'date_eval\',this.value)"></label>' +
     '<label>' + (cert ? 'Certifié par' : 'Réalisé par') + '<input ' + (ro ? 'disabled' : '') + ' maxlength="80" value="' + prEsc(e.realise_par || '') + '" oninput="EVA.ed.realise_par=this.value;EVA.dirty=true"></label>' +
     D.ctx.map(c => '<label>' + prEsc(c.lib) + '<input ' + (ro ? 'disabled' : '') + ' maxlength="30" value="' + prEsc(e.contexte[c.id] || '') + '" oninput="evaCtx(\'' + c.id + '\',this.value)"></label>').join('') + '</div>' +
+    (ro ? '' : evaDejaHtml(e)) +
     evaSumHtml(e) +
     '<div class="eva-bar">' + (ro ? '' : '<button class="prm-btn" onclick="evaAll(\'OUI\')" title="Met « OUI » sur tous les critères sans réponse (comme le classeur vierge)">Tout à OUI</button><button class="prm-btn" onclick="evaAll(null)">Tout effacer</button>') +
     (canPts ? '<button class="prm-btn' + (pOn ? ' pri' : '') + '" onclick="evaPtsToggle()" title="Modifier les points de chaque critère, pour cette fiche seulement">' + (pOn ? 'Points : modification en cours' : 'Modifier les points') + '</button>' + (nMod ? '<button class="prm-btn" onclick="evaPtsReset()">Remettre les points du modèle</button>' : '') : '') +
@@ -6478,7 +6499,7 @@ async function evaSave(valider) {
 }
 async function evaDelete() {
   const e = EVA.ed; if (!e || !e.id) return;
-  if (!confirm('Supprimer cette évaluation' + (e.statut === 'valide' ? ' ? La prime de la période reviendra à l\'évaluation validée précédente (ou sera retirée s\'il n\'y en a pas)' : '') + ' ?')) return;
+  if (!confirm('Supprimer cette évaluation' + (e.statut !== 'valide' ? '' : e.form === 'certif' ? ' ? La prime de la période reviendra à l\'évaluation validée précédente (ou sera retirée s\'il n\'y en a pas)' : ' ? La prime de cette évaluation sera retirée (les autres évaluations de la période restent payées)') + ' ?')) return;
   try { await prDel('primes_formulaires', 'id=eq.' + e.id); EVA.rows = EVA.rows.filter(x => x.id !== e.id); EVA.ed = null; EVA.dirty = false; evaRender(); evaMsg('Évaluation supprimée.'); evaRefreshPrimes(); }
   catch (x) { const m = document.getElementById('evaEdMsg'); if (m) m.textContent = 'Suppression impossible : ' + x.message; }
 }
@@ -6670,14 +6691,14 @@ async function evaMailGo(fmt) {
 // ── Export du suivi annuel : PDF (tableaux de l'écran) ──
 function evaPdfSuivi() {
   if (EVA.tab === 'acquis') return acqPdfSuivi();
-  const rs = EVA.sel ? [EVA.sel] : evaRestos(); let h = '<h1>Évaluations ' + EVA.annee + ' — suivi annuel</h1><div class="small">Édité le ' + evaDate(evaLocalDate()) + ' · dernière évaluation validée de chaque période</div>';
+  const rs = EVA.sel ? [EVA.sel] : evaRestos(); let h = '<h1>Évaluations ' + EVA.annee + ' — suivi annuel</h1><div class="small">Édité le ' + evaDate(evaLocalDate()) + ' · Focus et CFV : toutes les évaluations validées (chacune est payée) ; certification : la dernière</div>';
   evaForms().forEach(f => {
     const D = FORMS.DEFS[f], per = FORMS.periodes(f);
     rs.forEach(r => { const P = evaPersResto(f, r); if (!P.length) return;
       h += '<h2>' + evaEsc(D.court + ' — ' + prRestoLib(r)) + '</h2><table><thead><tr><th>Nom</th><th>Poste</th>' + per.map(x => '<th class="c">' + evaPerLib(x) + '</th>').join('') + '<th class="c">Moyenne</th></tr></thead><tbody>';
-      P.forEach(p => { const rets = per.map(x => FORMS.retenue(evaRows(f, p.personne_id, x))), ok = rets.filter(Boolean), moy = ok.length ? ok.reduce((a, x) => a + (+x.pct || 0), 0) / ok.length : null;
+      P.forEach(p => { const rets = per.map(x => FORMS.payees(f, evaRows(f, p.personne_id, x))), ok = rets.flat(), moy = ok.length ? ok.reduce((a, x) => a + (+x.pct || 0), 0) / ok.length : null;
         const posts = Object.keys(p.postes_mois || {}).filter(po => FORMS.postesConcernes(f, evaBareme()).includes(po)).map(po => prPosteLib(po)).join(' / ');
-        h += '<tr><td>' + evaEsc(p.nom) + '</td><td>' + evaEsc(posts) + '</td>' + rets.map(x => { if (!x) return '<td class="c so">—</td>'; const m = evaMontant(f, x.palier, p.personne_id); return '<td class="c ' + (x.palier === 5 ? 'ko' : x.palier === 0 ? 'ok' : '') + '">' + evaPct(x.pct, 1) + '<br><span class="small">' + (x.palier === 5 ? 'aucune prime' : 'palier ' + (x.palier + 1)) + (m != null ? ' · ' + prEur(m) : '') + '</span></td>'; }).join('') + '<td class="c"><b>' + (moy == null ? '—' : evaPct(moy, 1)) + '</b></td></tr>'; });
+        h += '<tr><td>' + evaEsc(p.nom) + '</td><td>' + evaEsc(posts) + '</td>' + rets.map(L => { if (!L.length) return '<td class="c so">—</td>'; const cls = L.length > 1 ? '' : (L[0].palier === 5 ? 'ko' : L[0].palier === 0 ? 'ok' : ''); return '<td class="c ' + cls + '">' + L.map(x => { const m = evaMontant(f, x.palier, p.personne_id); return evaPct(x.pct, 1) + '<br><span class="small">' + (x.palier === 5 ? 'aucune prime' : 'palier ' + (x.palier + 1)) + (m != null ? ' · ' + prEur(m) : '') + '</span>'; }).join('<br>') + '</td>'; }).join('') + '<td class="c"><b>' + (moy == null ? '—' : evaPct(moy, 1)) + '</b></td></tr>'; });
       h += '</tbody></table>'; });
   });
   evaPrint('Evaluations_' + EVA.annee, h);
@@ -6690,12 +6711,14 @@ async function evaExport() {
   const X = XLSX, wb = X.utils.book_new(), P = new Map(EVA.pers.map(p => [p.personne_id, p]));
   const H = { font: { bold: true, color: { rgb: 'FFFFFF' } }, fill: { fgColor: { rgb: '1F2937' } }, alignment: { horizontal: 'center', vertical: 'center', wrapText: true } }, T = { font: { bold: true, sz: 12 } };
   const add = (name, rows, cols, hdr) => { const ws = X.utils.aoa_to_sheet(rows); ws['!cols'] = (cols || []).map(w => ({ wch: w })); (hdr || []).forEach(r => { for (let c = 0; c < (rows[r] || []).length; c++) { const a = X.utils.encode_cell({ r, c }); if (ws[a]) ws[a].s = H; } }); if (ws.A1) ws.A1.s = T; X.utils.book_append_sheet(wb, ws, name.slice(0, 31)); };
-  const rs = evaRestos(), val = (f, pid, per) => FORMS.retenue(evaRows(f, pid, per));
+  const rs = evaRestos(), val = (f, pid, per) => FORMS.payees(f, evaRows(f, pid, per));
   evaForms().forEach(f => {
-    const D = FORMS.DEFS[f], per = FORMS.periodes(f), rows = [[D.court.toUpperCase() + ' ' + EVA.annee + ' — suivi annuel (résultat de la dernière évaluation validée de chaque période)'], [], ['RESTAURANT', 'NOM'].concat(per.flatMap(p => [p + ' %', p + ' PALIER', p + ' DATE', p + ' RÉALISÉ PAR']), ['MOYENNE'])];
-    rs.forEach(r => evaPersResto(f, r).forEach(p => { const rets = per.map(pp => val(f, p.personne_id, pp)), ok = rets.filter(Boolean);
-      rows.push([prRestoLib(r), p.nom].concat(rets.flatMap(x => x ? [Math.round(x.pct * 1000) / 10, x.palier === 5 ? 'aucune prime' : x.palier + 1, evaDate(x.date_eval), x.realise_par || ''] : ['', '', '', '']), [ok.length ? Math.round(ok.reduce((a, x) => a + x.pct, 0) / ok.length * 1000) / 10 : ''])); }));
-    add('SUIVI ' + D.court.toUpperCase(), rows, [16, 22].concat(per.flatMap(() => [9, 11, 11, 18]), [10]), [2]);
+    const D = FORMS.DEFS[f], per = FORMS.periodes(f), qui = rs.flatMap(r => evaPersResto(f, r).map(p => ({ r, p, rets: per.map(pp => val(f, p.personne_id, pp)) })));
+    const nb = per.map((pp, k) => qui.reduce((m, q) => Math.max(m, q.rets[k].length), 1)), lib = per.flatMap((pp, k) => [...Array(nb[k])].map((_, n) => pp + (n ? ' (' + (n + 1) + ')' : '')));
+    const rows = [[D.court.toUpperCase() + ' ' + EVA.annee + (f === 'certif' ? ' — suivi annuel (résultat de la dernière évaluation validée de chaque période)' : ' — suivi annuel (toutes les évaluations validées : chacune est payée)')], [], ['RESTAURANT', 'NOM'].concat(lib.flatMap(p => [p + ' %', p + ' PALIER', p + ' DATE', p + ' RÉALISÉ PAR']), ['MOYENNE'])];
+    qui.forEach(({ r, p, rets }) => { const ok = rets.flat();
+      rows.push([prRestoLib(r), p.nom].concat(rets.flatMap((L, k) => [...Array(nb[k])].flatMap((_, n) => { const x = L[n]; return x ? [Math.round(x.pct * 1000) / 10, x.palier === 5 ? 'aucune prime' : x.palier + 1, evaDate(x.date_eval), x.realise_par || ''] : ['', '', '', '']; })), [ok.length ? Math.round(ok.reduce((a, x) => a + (+x.pct || 0), 0) / ok.length * 1000) / 10 : ''])); });
+    add('SUIVI ' + D.court.toUpperCase(), rows, [16, 22].concat(lib.flatMap(() => [9, 11, 11, 18]), [10]), [2]);
   });
   const det = [['ÉVALUATIONS ' + EVA.annee + ' (toutes, validées et brouillons)'], [], ['RESTAURANT', 'NOM', 'FORMULAIRE', 'PÉRIODE', 'DATE', 'RÉALISÉ PAR', 'STATUT', 'POINTS', 'MAXIMUM', 'RÉSULTAT %', 'PALIER', 'POINTS MODIFIÉS', 'COMMENTAIRE']];
   EVA.rows.slice().sort((a, b) => String(a.restaurant).localeCompare(b.restaurant) || String(a.form).localeCompare(b.form) || String(a.periode).localeCompare(b.periode)).forEach(x => { const p = P.get(x.personne_id) || { nom: '?' };
@@ -15550,7 +15573,15 @@ body.dark-mode #espace-securite .st-late{background:rgba(220,38,38,.25);color:#f
 .sec-box .sec-in{font-family:inherit;font-size:.84rem;padding:8px 10px;border:1.5px solid var(--border);border-radius:9px;background:var(--card2);color:var(--text);box-sizing:border-box;width:100%}
 .sec-err{font-size:.74rem;font-weight:700;color:#b45309;min-height:1em}
 .sec-hist{display:flex;flex-wrap:wrap;gap:6px}.sec-hist span{background:var(--card2);border:1px solid var(--border);border-radius:999px;padding:3px 10px;font-size:.74rem;display:inline-flex;gap:6px;align-items:center}.sec-hist button{border:none;background:transparent;color:var(--muted);cursor:pointer;font-size:.9rem;line-height:1;padding:0}
-@media (max-width:760px){#espace-securite table.sec-t thead{display:none}#espace-securite table.sec-t,#espace-securite table.sec-t tbody,#espace-securite table.sec-t tr,#espace-securite table.sec-t td{display:block;width:100%}#espace-securite table.sec-t tr{border-bottom:1.5px solid var(--border);padding:8px 4px}#espace-securite table.sec-t td{border:0;padding:3px 8px}#espace-securite table.sec-t td[data-l]::before{content:attr(data-l) " : ";font-size:.64rem;font-weight:800;color:var(--muted);text-transform:uppercase}.sec-ov{padding:0;align-items:stretch}.sec-box{width:100%;max-height:100%;border-radius:0}}
+#espace-securite .sec-att,.sec-box label.sec-att{display:inline-flex;align-items:center;gap:5px;flex-direction:row;font-family:inherit;font-size:.7rem;font-weight:700;padding:3px 9px;border-radius:999px;border:1.5px dashed var(--border);background:transparent;color:var(--muted);cursor:pointer;margin-top:4px;white-space:nowrap;text-decoration:none}
+#espace-securite .sec-att.ok{border-style:solid;color:var(--text);background:var(--card2)}
+.sec-att input{display:none}.sec-att.busy{opacity:.5;pointer-events:none}
+.sec-vl{display:grid;gap:8px}.sec-v{border:1px solid var(--border);border-radius:10px;padding:8px 10px;background:var(--card2);display:grid;gap:6px}
+.sec-vh{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px 10px;font-weight:800;font-size:.84rem}.sec-vh>span{display:inline-flex;align-items:center;gap:8px}
+.sec-box label.sec-att{margin-top:0}
+.sec-f{display:flex;align-items:center;gap:8px;font-size:.78rem}.sec-f>span{flex:1;min-width:0;display:grid}.sec-f a{color:var(--text);font-weight:700;overflow-wrap:anywhere}.sec-f small{color:var(--muted);font-size:.68rem}
+.sec-x{border:none;background:transparent;color:var(--muted);cursor:pointer;font-family:inherit;font-size:.72rem;font-weight:700;padding:2px 4px}.sec-x:hover{color:#dc2626}
+@media (max-width:760px){#espace-securite table.sec-t thead{display:none}#espace-securite table.sec-t,#espace-securite table.sec-t tbody,#espace-securite table.sec-t tr,#espace-securite table.sec-t td{display:block;width:100%}#espace-securite table.sec-t tr{border-bottom:1.5px solid var(--border);padding:8px 4px}#espace-securite table.sec-t td{border:0;padding:3px 8px}#espace-securite table.sec-t td[data-l]::before{content:attr(data-l) " : ";font-size:.64rem;font-weight:800;color:var(--muted);text-transform:uppercase}.sec-ov{padding:0;align-items:stretch}.sec-box{width:100%;max-height:100%;border-radius:0;align-content:start}}
 </style>
 <div id="espace-securite" style="display:none">
   <div class="main">
@@ -15566,7 +15597,7 @@ body.dark-mode #espace-securite .st-late{background:rgba(220,38,38,.25);color:#f
 // ══ REGISTRE DE SÉCURITÉ : un contrôle = un dispositif suivi dans un restaurant (société, contact, périodicité en mois, historique des visites) ══
 // Données dans Supabase (table securite_controles), lues et écrites avec le jeton de la personne : droits = tuile « Registre de sécurité » (1 consultation, 2 modification) ET restaurant de son périmètre (contrôlé par la base).
 // Prochaine échéance = dernière visite + périodicité en mois (même règle que le classeur de suivi). Rien n'est jamais supprimé : un contrôle abandonné se désactive.
-const SEC = { rights: null, FR: '', restos: [], resto: null, rows: [], loaded: false, loading: false, filter: 'all', q: '', edit: null, err: '', badge: null };
+const SEC = { rights: null, FR: '', restos: [], resto: null, rows: [], loaded: false, loading: false, filter: 'all', q: '', edit: null, err: '', badge: null, rap: {}, urls: {}, pj: false, pjErr: '' };
 const SEC_SOON = 30;                                                           // jours : « bientôt à faire »
 const secLvl = () => (SEC.rights && SEC.rights.acces && typeof SEC.rights.acces === 'object') ? (+SEC.rights.acces.sec || 0) : 0;
 const secCan = () => secLvl() >= 2;
@@ -15625,9 +15656,9 @@ async function secLoad() {
   SEC.loading = true; SEC.err = ''; secRender();
   if (!SEC.resto) { SEC.loading = false; SEC.rows = []; secRender(); return; }
   const r = await secApi('/rest/v1/securite_controles?' + 'franchise=eq.' + encodeURIComponent(SEC.FR) + '&restaurant=eq.' + encodeURIComponent(SEC.resto) + '&select=*&order=ordre.asc,cree_le.asc');
-  SEC.loading = false;
+  if (!r.ok) SEC.loading = false;
   if (!r.ok) { SEC.err = (r.j && r.j.message) || 'lecture impossible'; if (/relation|does not exist|schema cache/i.test(SEC.err)) SEC.err = 'Le registre n\'est pas encore installé dans la base (script SQL « migration_securite.sql »).'; SEC.rows = []; secRender(); return; }
-  SEC.rows = r.j || []; SEC.loaded = true; secRender(); secBadgeLoad();
+  SEC.rows = r.j || []; SEC.loaded = true; try { await secRapLoad(); } catch (e) { SEC.pj = false; } SEC.loading = false; secRender(); secBadgeLoad();
 }
 function secSetResto(k) { SEC.resto = k; SEC.filter = 'all'; SEC.q = ''; secLoad(); }
 function secSetFilter(f) { SEC.filter = f; secRender(); }
@@ -15635,7 +15666,7 @@ function secSetQ(v) { SEC.q = String(v || ''); const t = document.getElementById
 function secListRows() {
   const t = secToday(), q = SEC.q.toLowerCase().split(/\s+/).filter(Boolean);
   return SEC.rows.filter(x => x.actif !== false).map(x => ({ x, s: secState(x, t) }))
-    .filter(o => (SEC.filter === 'all' || o.s.k === SEC.filter) && (!q.length || q.every(w => (o.x.dispositif + ' ' + o.x.societe + ' ' + o.x.contact + ' ' + o.x.note).toLowerCase().includes(w))))
+    .filter(o => (SEC.filter === 'all' || (SEC.filter === 'norap' ? secSansRapport(o.x) : o.s.k === SEC.filter)) && (!q.length || q.every(w => (o.x.dispositif + ' ' + o.x.societe + ' ' + o.x.contact + ' ' + o.x.note).toLowerCase().includes(w))))
     .sort((a, b) => SEC_RANK[a.s.k] - SEC_RANK[b.s.k] || String(a.s.next || '').localeCompare(String(b.s.next || '')) || (a.x.ordre || 0) - (b.x.ordre || 0));
 }
 function secListHtml() {
@@ -15643,11 +15674,18 @@ function secListHtml() {
   if (!rows.length) return '<div class="hint" style="margin:8px 0">' + (SEC.rows.some(x => x.actif !== false) ? 'Aucun contrôle pour ce filtre.' : 'Aucun contrôle enregistré pour ce restaurant' + (can ? ' : ajoutez-en avec « + Ajouter un contrôle ».' : '.')) + '</div>';
   return '<div class="sec-w"><table class="sec-t"><thead><tr><th>Contrôle</th><th>Société · contact</th><th>Périodicité</th><th>Dernière visite</th><th>Prochaine échéance</th><th></th></tr></thead><tbody>' + rows.map(({ x, s }) => {
     const v = (x.visites || []).slice().sort(), last = v[v.length - 1] || null;
+    let att = '';
+    if (SEC.pj && last) {
+      const L = secRaps(x.id, last);
+      if (L.length === 1 && secUrl(L[0].chemin)) att = '<div><a class="sec-att ok" href="' + secE(secUrl(L[0].chemin)) + '" target="_blank" rel="noopener" title="' + secE(L[0].nom) + '">' + SEC_ICO.clip + 'Rapport</a></div>';
+      else if (L.length) att = '<div><button class="sec-att ok" type="button" onclick="secHist(\'' + secE(x.id) + '\')">' + SEC_ICO.clip + (L.length > 1 ? L.length + ' rapports' : 'Rapport') + '</button></div>';
+      else att = can ? '<div>' + secAttLabel(x.id, last, 'Joindre le rapport') + '</div>' : '<div class="sec-sub">pas de rapport</div>';
+    }
     const when = s.k === 'never' ? 'à planifier' : s.n < 0 ? 'en retard de ' + (-s.n) + ' j' : s.n === 0 ? 'aujourd\'hui' : 'dans ' + s.n + ' j';
     return '<tr><td data-l="Contrôle"><b>' + secE(x.dispositif) + '</b>' + (x.note ? '<div class="sec-sub">' + secE(x.note) + '</div>' : '') + '</td>'
       + '<td data-l="Société">' + (x.societe ? secE(x.societe) : '<span style="color:var(--muted)">—</span>') + (x.contact ? '<div class="sec-sub">' + secE(x.contact) + '</div>' : '') + '</td>'
       + '<td data-l="Périodicité">' + secPer(+x.periodicite_mois) + '</td>'
-      + '<td data-l="Dernière visite">' + secFmt(last) + (v.length ? '<div class="sec-sub">' + v.length + ' visite' + (v.length > 1 ? 's' : '') + ' enregistrée' + (v.length > 1 ? 's' : '') + '</div>' : '') + '</td>'
+      + '<td data-l="Dernière visite">' + secFmt(last) + (v.length ? '<div class="sec-sub">' + v.length + ' visite' + (v.length > 1 ? 's' : '') + ' enregistrée' + (v.length > 1 ? 's' : '') + '</div>' : '') + att + '</td>'
       + '<td data-l="Échéance"><span class="sec-st st-' + s.k + '">' + SEC_LBL[s.k] + '</span><div class="sec-sub">' + (s.next ? secFmt(s.next) + ' · ' : '') + when + '</div></td>'
       + '<td class="sec-act">' + (can ? '<button class="sec-btn pri" type="button" onclick="secVisit(\'' + secE(x.id) + '\')" title="Enregistrer une visite">✓ Visite effectuée</button>' : '') + '<button class="sec-btn" type="button" onclick="secHist(\'' + secE(x.id) + '\')">Historique</button>' + (can ? '<button class="sec-btn" type="button" onclick="secEdit(\'' + secE(x.id) + '\')">Modifier</button>' : '') + '</td></tr>';
   }).join('') + '</tbody></table></div>';
@@ -15660,10 +15698,88 @@ function secRender() {
   const t = secToday(), cnt = { late: 0, soon: 0, ok: 0, never: 0 }; SEC.rows.filter(x => x.actif !== false).forEach(x => { cnt[secState(x, t).k]++; });
   const pill = (k, l, n) => '<button class="sec-pill' + (SEC.filter === k ? ' on' : '') + '" type="button" onclick="secSetFilter(\'' + k + '\')"><b>' + n + '</b><span>' + l + '</span></button>';
   card.innerHTML = '<div class="sec-bar">' + chips + (secCan() ? '<button class="sec-btn pri" type="button" onclick="secEdit(\'\')">+ Ajouter un contrôle</button>' : '<span style="font-size:.74rem;color:var(--muted)">Consultation seule</span>') + '</div>'
-    + '<div class="sec-sum">' + pill('all', 'Tous', SEC.rows.filter(x => x.actif !== false).length) + pill('late', secDot('late') + 'En retard', cnt.late) + pill('soon', secDot('soon') + 'Dans ' + SEC_SOON + ' j', cnt.soon) + pill('never', secDot('never') + 'Jamais fait', cnt.never) + pill('ok', secDot('ok') + 'À jour', cnt.ok) + '</div>'
+    + '<div class="sec-sum">' + pill('all', 'Tous', SEC.rows.filter(x => x.actif !== false).length) + pill('late', secDot('late') + 'En retard', cnt.late) + pill('soon', secDot('soon') + 'Dans ' + SEC_SOON + ' j', cnt.soon) + pill('never', secDot('never') + 'Jamais fait', cnt.never) + pill('ok', secDot('ok') + 'À jour', cnt.ok) + (SEC.pj ? pill('norap', SEC_ICO.clip + ' Sans rapport', SEC.rows.filter(x => x.actif !== false && secSansRapport(x)).length) : '') + '</div>'
+    + (SEC.pjErr ? '<div class="sec-err">' + secE(SEC.pjErr) + '</div>' : '')
     + '<div style="margin:0 0 10px"><input class="sec-in" id="secQ" type="search" placeholder="Rechercher : contrôle, société, contact" value="' + secE(SEC.q) + '" oninput="secSetQ(this.value)" aria-label="Rechercher un contrôle"></div>'
     + (SEC.loading ? '<div class="hint">Chargement…</div>' : '<div id="secList">' + secListHtml() + '</div>')
-    + '<div class="hint" style="margin-top:10px">Échéance = dernière visite + périodicité. « Bientôt » = dans ' + SEC_SOON + ' jours ou moins. Les visites s\'ajoutent (jamais effacées en silence) ; un contrôle abandonné se désactive dans « Modifier ».</div>';
+    + '<div class="hint" style="margin-top:10px">Échéance = dernière visite + périodicité. « Bientôt » = dans ' + SEC_SOON + ' jours ou moins. Les visites s\'ajoutent (jamais effacées en silence) ; un contrôle abandonné se désactive dans « Modifier ».' + (SEC.pj ? ' Rapport : PDF ou photo (20 Mo maximum) rattaché à une visite ; « Sans rapport » = dernière visite sans pièce jointe.' : '') + '</div>';
+}
+// ── Rapports en pièce jointe (PDF ou photo) : un fichier est rattaché à UNE visite d'UN contrôle ; espace de stockage privé, liens temporaires (migration_securite_rapports.sql) ──
+const SEC_PJ_MAX = 20 * 1024 * 1024;
+const secSvg = d => '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + d + '</svg>';
+const SEC_ICO = { clip: secSvg('<path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/>'),
+  doc: secSvg('<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/>'),
+  img: secSvg('<rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/>') };
+const secSize = n => n >= 1048576 ? (n / 1048576).toFixed(1).replace('.', ',') + ' Mo' : Math.max(1, Math.round((n || 0) / 1024)) + ' Ko';
+const secRaps = (id, d) => (SEC.rap[id] || []).filter(r => !d || r.visite === d);
+const secLast = x => { const v = (x.visites || []).slice().sort(); return v[v.length - 1] || null; };
+const secSansRapport = x => { const l = secLast(x); return !!l && !secRaps(x.id, l).length; };
+const secUrl = path => { const u = SEC.urls[path]; return u && u.exp > Date.now() + 60000 ? u.url : ''; };
+const secAttLabel = (id, d, txt) => '<label class="sec-att" tabindex="0" title="PDF ou photo, 20 Mo maximum" onkeydown="if(event.key===\'Enter\'||event.key===\' \'){event.preventDefault();this.querySelector(\'input\').click()}">' + SEC_ICO.clip + txt
+  + '<input type="file" accept="application/pdf,image/*" multiple aria-label="' + txt + '" onchange="secAttach(this,\'' + secE(id) + '\',\'' + d + '\')"></label>';
+async function secRapLoad() {                                                   // rapports des contrôles affichés ; table absente (script SQL pas encore exécuté) = rien n'est proposé
+  SEC.rap = {}; SEC.pjErr = '';
+  const ids = SEC.rows.map(x => x.id);
+  const r = await secApi('/rest/v1/securite_rapports?select=*&retire_le=is.null&controle_id=in.(' + (ids.length ? ids.join(',') : '00000000-0000-0000-0000-000000000000') + ')&order=visite.desc,ajoute_le.asc&limit=2000');
+  if (!r.ok || !Array.isArray(r.j)) { const m = String((r.j && r.j.message) || ''); SEC.pj = !(r.status === 404 || /relation|does not exist|schema cache/i.test(m)); if (SEC.pj) SEC.pjErr = 'Rapports joints non chargés : rechargez la page.'; return; }
+  SEC.pj = true; r.j.forEach(x => { (SEC.rap[x.controle_id] || (SEC.rap[x.controle_id] = [])).push(x); });
+  await secSign(r.j.map(x => x.chemin));
+}
+async function secSign(paths) {                                                 // liens temporaires (1 h) pour ouvrir les fichiers
+  const now = Date.now(), need = paths.filter(p => !(SEC.urls[p] && SEC.urls[p].exp > now + 120000)); if (!need.length) return;
+  const r = await secApi('/storage/v1/object/sign/securite-rapports', 'POST', { expiresIn: 3600, paths: need }); if (!r.ok || !Array.isArray(r.j)) return;
+  const base = String((FRANCHISE_CFG.auth && FRANCHISE_CFG.auth.supabase_url) || '').replace(/\/+$/, '') + '/storage/v1';
+  r.j.forEach(z => { const u = z && !z.error && (z.signedURL || z.signedUrl); if (u && z.path) SEC.urls[z.path] = { url: /^(https?|blob):/.test(u) ? u : base + encodeURI(u), exp: now + 3600000 }; });
+}
+async function secPrepare(f) {                                                  // fichier choisi → { name, type, blob } ; les photos sont réduites dans le navigateur
+  const name = String(f.name || '').trim();
+  if (f.type === 'application/pdf' || /\.pdf$/i.test(name)) {
+    if (!f.size) throw new Error('ce fichier est vide'); if (f.size > SEC_PJ_MAX) throw new Error('PDF trop lourd (' + secSize(f.size) + ', 20 Mo maximum)');
+    return { name: name || 'rapport.pdf', type: 'application/pdf', blob: f.slice(0, f.size, 'application/pdf') };
+  }
+  if (!intervIsImg(f)) throw new Error('seuls les PDF et les photos sont acceptés');
+  let c; try { c = await intervCompress(f); } catch (e) { throw new Error('photo illisible : prenez-la en JPEG'); }
+  const m = /^data:([^;,]+);base64,(.*)$/.exec(String(c.data || ''));
+  if (!m || !['image/jpeg', 'image/png', 'image/webp'].includes(m[1])) throw new Error('format de photo non lisible ici : prenez-la en JPEG');
+  const bin = atob(m[2]), u8 = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+  const blob = new Blob([u8], { type: m[1] }); if (blob.size > SEC_PJ_MAX) throw new Error('photo trop lourde (20 Mo maximum)');
+  return { name: c.name || 'photo.jpg', type: m[1], blob };
+}
+async function secEnvoyer(x, d, files) {                                        // dépose chaque fichier dans le dossier du contrôle puis le rattache à la visite (la base revérifie droits, type et taille)
+  let ok = 0; const ko = [];
+  for (const f of files) {
+    try {
+      const p = await secPrepare(f), tok = await SBA.token(); if (!tok) throw new Error('session expirée');
+      const ext = { 'application/pdf': 'pdf', 'image/png': 'png', 'image/webp': 'webp' }[p.type] || 'jpg';
+      const path = SEC.FR + '/' + x.restaurant.replace(/ /g, '_') + '/' + x.id + '/' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8) + '.' + ext;
+      const up = await SBA.upload('/storage/v1/object/securite-rapports/' + path.split('/').map(encodeURIComponent).join('/'), p.blob, tok, p.type);
+      if (!up.ok) throw new Error('fichier non envoyé' + (up.j && up.j.message ? ' (' + up.j.message + ')' : ''));
+      const r = await secApi('/rest/v1/securite_rapports', 'POST', { controle_id: x.id, visite: d, chemin: path, nom: p.name, type: p.type, taille: p.blob.size }, { Prefer: 'return=representation' });
+      if (!r.ok || !Array.isArray(r.j) || !r.j.length) throw new Error(String((r.j && r.j.message) || 'accès refusé').replace(/^registre sécurité : /, ''));
+      (SEC.rap[x.id] || (SEC.rap[x.id] = [])).push(r.j[0]); ok++;
+    } catch (e) { ko.push((f.name || 'fichier') + ' : ' + e.message); }
+  }
+  await secSign((SEC.rap[x.id] || []).map(r => r.chemin));
+  return { ok, ko };
+}
+async function secAttach(input, id, d) {                                        // « Joindre le rapport » (liste ou historique)
+  const files = Array.from(input.files || []); input.value = ''; const x = secRow(id); if (!x || !files.length || !secCan()) return;
+  const lab = input.parentNode; if (lab) lab.classList.add('busy');
+  const res = await secEnvoyer(x, d, files);
+  secRender(); if (SEC.edit && SEC.edit.mode === 'hist' && SEC.edit.id === id) secHist(id);
+  if (res.ko.length) secToast('Non joint : ' + res.ko.join(' ; '), true); else secToast(res.ok > 1 ? res.ok + ' rapports joints.' : 'Rapport joint.');
+}
+async function secRetirer(rid) {                                                // le rapport disparaît du registre ; le fichier est conservé
+  const id = SEC.edit && SEC.edit.id, r0 = (SEC.rap[id] || []).find(r => String(r.id) === String(rid)); if (!r0 || !secCan() || !confirm('Retirer « ' + r0.nom + ' » ? Il ne sera plus visible dans le registre.')) return;
+  const r = await secApi('/rest/v1/securite_rapports?id=eq.' + encodeURIComponent(rid), 'PATCH', { retire_le: new Date().toISOString() }, { Prefer: 'return=representation' });
+  if (!r.ok || !Array.isArray(r.j) || !r.j.length || !r.j[0].retire_le) { secToast('Non retiré : ' + ((r.j && r.j.message) || 'accès refusé'), true); return; }
+  SEC.rap[id] = SEC.rap[id].filter(x => String(x.id) !== String(rid)); secRender(); secHist(id); secToast('Rapport retiré.');
+}
+function secFichierHtml(r, can) {
+  const u = secUrl(r.chemin), nm = secE(r.nom || 'rapport'), img = /^image\//.test(r.type || '');
+  return '<div class="sec-f">' + (img ? SEC_ICO.img : SEC_ICO.doc) + '<span>' + (u ? '<a href="' + secE(u) + '" target="_blank" rel="noopener">' + nm + '</a>' : '<b>' + nm + '</b>')
+    + '<small>' + (img ? 'Photo' : 'PDF') + ' · ' + secSize(r.taille) + ' · joint le ' + secFmt(String(r.ajoute_le || '').slice(0, 10)) + '</small></span>'
+    + (can ? '<button type="button" class="sec-x" title="Retirer ce rapport (mauvais fichier)" onclick="secRetirer(\'' + secE(r.id) + '\')">Retirer</button>' : '') + '</div>';
 }
 // ── fenêtres : visite effectuée, historique, ajout / modification ──
 function secOpen(html) { document.getElementById('secBox').innerHTML = html; document.getElementById('secOv').classList.add('open'); }
@@ -15671,22 +15787,41 @@ function secClose() { SEC.edit = null; document.getElementById('secOv').classLis
 const secRow = id => SEC.rows.find(x => String(x.id) === String(id));
 function secVisit(id) {
   const x = secRow(id); if (!x) return; SEC.edit = { id, mode: 'visit' };
-  secOpen('<h3>✓ Visite effectuée</h3><div class="sec-sub" style="font-size:.78rem">' + secE(x.dispositif) + (x.societe ? ' · ' + secE(x.societe) : '') + '</div><label>Date de la visite<input class="sec-in" id="secD" type="date" value="' + secToday() + '" max="' + secIso(new Date(Date.now() + 366 * 864e5)) + '"></label><div class="sec-err" id="secErr"></div><div style="display:flex;gap:8px;justify-content:flex-end"><button class="sec-btn" type="button" onclick="secClose()">Annuler</button><button class="sec-btn pri" type="button" id="secGo" onclick="secVisitSave()">Enregistrer</button></div>');
+  secOpen('<h3>✓ Visite effectuée</h3><div class="sec-sub" style="font-size:.78rem">' + secE(x.dispositif) + (x.societe ? ' · ' + secE(x.societe) : '') + '</div><label>Date de la visite<input class="sec-in" id="secD" type="date" value="' + secToday() + '" max="' + secIso(new Date(Date.now() + 366 * 864e5)) + '"></label>' + (SEC.pj ? '<label>Rapport de la visite (PDF ou photo, facultatif : on peut aussi le joindre plus tard)<input class="sec-in" id="secPj" type="file" accept="application/pdf,image/*" multiple></label>' : '') + '<div class="sec-err" id="secErr"></div><div style="display:flex;gap:8px;justify-content:flex-end"><button class="sec-btn" type="button" onclick="secClose()">Annuler</button><button class="sec-btn pri" type="button" id="secGo" onclick="secVisitSave()">Enregistrer</button></div>');
 }
 async function secVisitSave() {
   const x = secRow(SEC.edit && SEC.edit.id), d = (document.getElementById('secD') || {}).value, err = document.getElementById('secErr'); if (!x) return;
   if (!/^\d{4}-\d{2}-\d{2}$/.test(d || '')) { err.textContent = 'Indiquez la date de la visite.'; return; }
-  if ((x.visites || []).includes(d)) { err.textContent = 'Cette visite est déjà enregistrée.'; return; }
-  await secPatch(x, { visites: (x.visites || []).concat([d]) }, 'Visite du ' + secFmt(d) + ' enregistrée.');
+  const inp = document.getElementById('secPj'), files = inp ? Array.from(inp.files || []) : [], deja = (x.visites || []).includes(d);
+  if (deja && !files.length) { err.textContent = 'Cette visite est déjà enregistrée.'; return; }
+  if (!files.length) { await secPatch(x, { visites: (x.visites || []).concat([d]) }, 'Visite du ' + secFmt(d) + ' enregistrée.'); return; }
+  const btn = document.getElementById('secGo'); if (btn) btn.disabled = true;
+  if (!deja) {
+    const r = await secApi('/rest/v1/securite_controles?id=eq.' + encodeURIComponent(x.id), 'PATCH', { visites: (x.visites || []).concat([d]) }, { Prefer: 'return=representation' });
+    if (!r.ok || !Array.isArray(r.j) || !r.j.length) { if (btn) btn.disabled = false; err.textContent = 'Non enregistré : ' + String((r.j && r.j.message) || 'accès refusé').replace(/^registre sécurité : /, '') + '.'; return; }
+    Object.assign(x, r.j[0]);
+  }
+  err.textContent = 'Envoi du rapport…';
+  const res = await secEnvoyer(x, d, files);
+  secClose(); secRender(); secBadgeLoad();
+  if (res.ko.length) secToast('Visite enregistrée, mais non joint : ' + res.ko.join(' ; '), true); else secToast('Visite du ' + secFmt(d) + ' enregistrée avec ' + (res.ok > 1 ? res.ok + ' rapports.' : 'son rapport.'));
 }
 function secHist(id) {
   const x = secRow(id); if (!x) return; const v = (x.visites || []).slice().sort().reverse(), can = secCan(); SEC.edit = { id, mode: 'hist' };
   secOpen('<h3>Historique des visites</h3><div class="sec-sub" style="font-size:.78rem">' + secE(x.dispositif) + (x.societe ? ' · ' + secE(x.societe) : '') + ' · ' + secPer(+x.periodicite_mois) + '</div>'
-    + (v.length ? '<div class="sec-hist">' + v.map(d => '<span>' + secFmt(d) + (can ? '<button type="button" title="Retirer cette date (erreur de saisie)" onclick="secDelVisit(\'' + d + '\')">✕</button>' : '') + '</span>').join('') + '</div>' : '<div class="hint">Aucune visite enregistrée.</div>')
+    + (SEC.pj ? secHistRapports(x, can) : v.length ? '<div class="sec-hist">' + v.map(d => '<span>' + secFmt(d) + (can ? '<button type="button" title="Retirer cette date (erreur de saisie)" onclick="secDelVisit(\'' + d + '\')">✕</button>' : '') + '</span>').join('') + '</div>' : '<div class="hint">Aucune visite enregistrée.</div>')
     + '<div class="sec-err" id="secErr"></div><div style="display:flex;gap:8px;justify-content:flex-end"><button class="sec-btn" type="button" onclick="secClose()">Fermer</button></div>');
 }
+function secHistRapports(x, can) {                                             // chaque date de visite avec ses rapports ; une date retirée qui a des rapports reste affichée
+  const dates = Array.from(new Set((x.visites || []).concat(secRaps(x.id).map(r => r.visite)))).sort().reverse();
+  if (!dates.length) return '<div class="hint">Aucune visite enregistrée.</div>';
+  return '<div class="sec-vl">' + dates.map(d => { const L = secRaps(x.id, d), la = (x.visites || []).includes(d);
+    return '<div class="sec-v"><div class="sec-vh"><span>' + secFmt(d) + (la ? '' : ' <small class="sec-sub">(date retirée)</small>') + '</span><span>'
+      + (can && la ? secAttLabel(x.id, d, 'Ajouter un rapport') + '<button type="button" class="sec-x" title="Retirer cette date (erreur de saisie)" onclick="secDelVisit(\'' + d + '\')">✕ date</button>' : '') + '</span></div>'
+      + (L.length ? L.map(r => secFichierHtml(r, can)).join('') : '<div class="sec-sub">Aucun rapport joint.</div>') + '</div>'; }).join('') + '</div>';
+}
 async function secDelVisit(d) {
-  const x = secRow(SEC.edit && SEC.edit.id); if (!x || !secCan() || !confirm('Retirer la visite du ' + secFmt(d) + ' ? (à faire seulement pour corriger une erreur de saisie)')) return;
+  const x = secRow(SEC.edit && SEC.edit.id); if (!x || !secCan() || !confirm('Retirer la visite du ' + secFmt(d) + ' ? (à faire seulement pour corriger une erreur de saisie)' + (secRaps(x.id, d).length ? ' Les rapports joints à cette date restent consultables.' : ''))) return;
   await secPatch(x, { visites: (x.visites || []).filter(v => v !== d) }, 'Visite du ' + secFmt(d) + ' retirée.');
 }
 function secEdit(id) {
@@ -15718,7 +15853,7 @@ async function secPatch(x, body, okMsg) {
   if (!r.ok || !Array.isArray(r.j) || !r.j.length) { if (err) err.textContent = 'Non enregistré : ' + String((r.j && r.j.message) || 'accès refusé').replace(/^registre sécurité : /, '') + '.'; return false; }
   Object.assign(x, r.j[0]); secClose(); secRender(); secBadgeLoad(); secToast(okMsg); return true;
 }
-function secToast(t) { let e = document.getElementById('secToast'); if (!e) { e = document.createElement('div'); e.id = 'secToast'; e.style.cssText = 'position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:#166534;color:#fff;padding:9px 16px;border-radius:12px;font-size:.82rem;font-weight:700;z-index:100003;box-shadow:0 8px 24px rgba(0,0,0,.3)'; document.body.appendChild(e); } e.textContent = '✓ ' + t; e.style.display = 'block'; clearTimeout(e._t); e._t = setTimeout(() => { e.style.display = 'none'; }, 2600); }
+function secToast(t, ko) { let e = document.getElementById('secToast'); if (!e) { e = document.createElement('div'); e.id = 'secToast'; e.style.cssText = 'position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:#166534;color:#fff;padding:9px 16px;border-radius:12px;font-size:.82rem;font-weight:700;z-index:100003;box-shadow:0 8px 24px rgba(0,0,0,.3)'; document.body.appendChild(e); } e.textContent = (ko ? '✗ ' : '✓ ') + t; e.style.background = ko ? '#991b1b' : '#166534'; e.style.maxWidth = '92vw'; e.style.display = 'block'; clearTimeout(e._t); e._t = setTimeout(() => { e.style.display = 'none'; }, ko ? 7000 : 2600); }
 document.addEventListener('keydown', e => { const ov = document.getElementById('secOv'); if (ov && ov.classList.contains('open') && e.key === 'Escape') secClose(); });
 </script>
 
@@ -16185,6 +16320,12 @@ body.dark-mode .prm { --pg: #3b4259; }
 .eva-add { border: 1.5px dashed var(--gold); background: transparent; color: var(--text); font: 700 .72rem var(--font); padding: 6px 10px; border-radius: 9px; cursor: pointer; }
 .eva-add:hover { background: rgba(250,204,21,.18); }
 .eva-plus { border: 1px solid var(--border); background: var(--card); border-radius: 50%; width: 20px; height: 20px; margin-left: 4px; cursor: pointer; font-weight: 800; line-height: 1; color: var(--muted); padding: 0; }
+.eva-cs { display: inline-flex; align-items: center; gap: 0; }
+.eva-cl { display: inline-flex; flex-direction: column; align-items: center; gap: 3px; }
+.eva-c small { white-space: nowrap; }
+.eva-br { border: 1px dashed var(--border); background: transparent; color: var(--muted); font: 700 .62rem var(--font); padding: 1px 8px; border-radius: 20px; cursor: pointer; }
+.eva-deja { margin: 8px 0; border-left: 3px solid #d97706; }
+.prm-frm b { font-size: .62rem; margin-left: 1px; }
 .prm-frm { display: inline-flex; vertical-align: middle; color: var(--green); margin-left: 2px; }
 .eva-md { width: min(1000px, 100%); }
 .eva-sum { position: sticky; top: 0; z-index: 3; display: flex; gap: 20px; flex-wrap: wrap; align-items: center; background: var(--card2); border: 1.5px solid var(--border); border-radius: 12px; padding: 10px 14px; margin: 12px 0; box-shadow: 0 4px 10px rgba(0,0,0,.10); }
@@ -16742,7 +16883,7 @@ function switchEspace(name) {
 
 <!-- ════════ DÉTECTION DE MISE À JOUR ════════ -->
 <script>
-const BUILD_VERSION = '20261209-110546';
+const BUILD_VERSION = '20261217-214003';
 (function () {
   if (BUILD_VERSION === '__BUILD' + '_VERSION__') return; // template non généré
   try {
